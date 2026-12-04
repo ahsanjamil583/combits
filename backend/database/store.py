@@ -7,6 +7,10 @@ from pathlib import Path
 from backend.schemas.execution import Area
 
 
+class RunBusyError(Exception):
+    pass
+
+
 class Store:
     def __init__(self, path: Path):
         self.path = path
@@ -26,6 +30,21 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+
+    @contextmanager
+    def exclusive_run(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock = sqlite3.connect(self.path.with_suffix(self.path.suffix + '.lock.sqlite3'), timeout=0)
+        try:
+            try:
+                lock.execute('BEGIN EXCLUSIVE')
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    raise RunBusyError('Another ingestion is in progress for this session.') from exc
+                raise
+            yield
+        finally:
+            lock.close()
 
     def start_run(self, filename: str, raw: bytes) -> tuple[int, int, str]:
         with self.connect() as db:
@@ -118,6 +137,31 @@ class Store:
         with self.connect() as db:
             row = db.execute('SELECT id, payload FROM plan_versions ORDER BY id DESC LIMIT 1').fetchone()
         return {**json.loads(row['payload']), 'version': row['id']} if row else None
+
+    def history(self) -> list[dict]:
+        with self.connect() as db:
+            runs = [dict(row) for row in db.execute('''SELECT r.*, m.filename, p.id AS plan_version
+                FROM execution_runs r JOIN messages m ON r.message_id = m.id
+                LEFT JOIN plan_versions p ON r.id = p.run_id ORDER BY r.id''')]
+        return runs
+
+    def events(self, run_id: int | None = None) -> list[dict]:
+        query = 'SELECT * FROM decision_logs'
+        args = ()
+        if run_id is not None:
+            query += ' WHERE run_id = ?'
+            args = (run_id,)
+        with self.connect() as db:
+            return [dict(row) | {'payload': json.loads(row['payload'])}
+                    for row in db.execute(query + ' ORDER BY id', args)]
+
+    def unsplit_messages(self) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute('''SELECT r.id AS run_id, r.error, r.status, m.id AS message_id, m.filename, m.raw, m.received_at
+                FROM messages m JOIN execution_runs r ON r.message_id = m.id
+                WHERE NOT EXISTS (SELECT 1 FROM source_messages s WHERE s.message_id = m.id) ORDER BY m.id''').fetchall()
+        return [dict(row) | {'id': f'file-{row["message_id"]}', 'raw': row['raw'].decode('utf-8', errors='replace'),
+                             'reason': row['error']} for row in rows]
 
     def commit_run(self, result: dict, duration: float, sources: list[dict], claims: list[dict],
                    plan: dict | None = None, events: list[dict] | None = None) -> None:

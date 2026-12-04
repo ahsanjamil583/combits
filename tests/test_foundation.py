@@ -17,6 +17,7 @@ def settings_for(tmp_path: Path, **overrides) -> Settings:
         "api_key": None,
         "api_base_url": "http://127.0.0.1:9999/v1",
         "database_path": tmp_path / "test.sqlite3",
+        "output_path": tmp_path / "output",
         "model": "requested-test-model",
         "model_retries": 1,
         **overrides,
@@ -57,8 +58,8 @@ def test_initial_and_update_preserve_input_and_provider_metadata(tmp_path):
         assert [tuple(row) for row in db.execute("SELECT filename, raw FROM messages ORDER BY id")] == [
             ("initial.txt", initial), ("update.txt", update)
         ]
-        assert db.execute("SELECT COUNT(*) FROM decision_logs").fetchone()[0] == 2
-        assert db.execute("SELECT COUNT(*) FROM plan_versions").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM decision_logs WHERE event = 'ingestion'").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM plan_versions").fetchone()[0] == 1
     calls = store.calls()
     assert [call["number"] for call in calls] == [1, 2]
     assert all(call["area"] == "reading" and call["model"] == "reported-test-model" for call in calls)

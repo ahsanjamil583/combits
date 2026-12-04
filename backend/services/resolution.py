@@ -34,9 +34,12 @@ def effective_date(value: str | None, sent: str | None) -> str | None:
     return value
 
 
-def collect_sources(extraction: Extraction, raw: str, run_id: int) -> list[dict]:
+def collect_sources(extraction: Extraction, raw: str, run_id: int, previous: list[dict] | None = None) -> list[dict]:
+    chronology = [source.get('date') or source.get('inferred_date') for source in previous or []]
+    last = max((value for value in chronology if parse_date(value)), key=temporal_key, default=None)
     return [
         {'id': f'{run_id}.{index}', 'raw': body, 'fingerprint': fingerprint(body),
+         'inferred_date': last if message.date is None else None,
          **message.model_dump(mode='json')}
         for index, (message, body) in enumerate(zip(extraction.messages, message_spans(extraction.messages, raw)), 1)
     ]
@@ -51,11 +54,14 @@ def claim_rows(sources: list[dict]) -> list[dict]:
             for index, claim in enumerate(source[key], 1):
                 parsed = dict(claim)
                 if 'effective' in parsed:
-                    parsed['effective'] = effective_date(parsed['effective'], source['date'])
-                    parsed['expires'] = effective_date(parsed['expires'], source['date'])
+                    relative_base = source['date'] or source.get('inferred_date')
+                    parsed['effective'] = effective_date(parsed['effective'], relative_base)
+                    parsed['expires'] = effective_date(parsed['expires'], relative_base)
+                    if source.get('inferred_date') and claim.get('effective', None) != parsed['effective']:
+                        parsed['date_basis'] = 'Relative date anchored to the last known message date in this session.'
                 claims.append({
                     **parsed, 'id': f'{source["id"]}.{kind}.{index}', 'source_id': source['id'],
-                    'claim_type': kind, 'sender': source['sender'], 'sent': source['date'],
+                    'claim_type': kind, 'sender': source['sender'], 'sent': source['date'], 'inferred_date': source.get('inferred_date'),
                     'authority': source['authority'], 'status': 'unresolved' if kind == 'proposal' else 'accepted',
                     'reason': 'Proposal awaiting validation.' if kind == 'proposal' else 'Source evidence accepted.',
                 })
@@ -68,8 +74,9 @@ def temporal_key(value: str | None) -> tuple:
 
 
 def source_order(claim: dict) -> tuple:
-    sent = parse_date(claim.get('sent'))
-    return (sent is not None, temporal_key(claim.get('sent')), int(claim['source_id'].split('.')[0]),
+    value = claim.get('sent') or claim.get('inferred_date')
+    sent = parse_date(value)
+    return (sent is not None, temporal_key(value), int(claim['source_id'].split('.')[0]),
             int(claim['source_id'].split('.')[1]))
 
 

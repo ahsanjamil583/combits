@@ -32,5 +32,8 @@ class RunResult(BaseModel):
     affected_areas: list[Area] = []
     rejected: int = 0
     plan_version: int | None = None
+    outcome: Literal['processed', 'duplicate', 'no_change', 'updated', 'rejected', 'partially_accepted'] | None = None
+    differences: dict = {}
+    warnings: list[str] = []
     error_code: Literal["invalid_input", "model_unconfigured", "model_error", "deadline", "cancelled"] | None = None
     error: str | None = None
