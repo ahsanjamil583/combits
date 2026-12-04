@@ -90,3 +90,64 @@ class Store:
         for call in calls:
             call["input"] = json.loads(call["input"])
         return calls
+
+    def sources(self) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute('SELECT * FROM source_messages ORDER BY rowid').fetchall()
+        return [{**json.loads(row['payload']), **{key: row[key] for key in (
+            'id', 'run_id', 'message_id', 'raw', 'fingerprint', 'duplicate_of',
+        )}} for row in rows]
+
+    def duplicate_sources(self, raw: bytes) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute('''SELECT s.* FROM source_messages s JOIN messages m ON m.id = s.message_id
+                WHERE m.raw = ? AND s.run_id = (
+                  SELECT MIN(r.id) FROM execution_runs r JOIN messages i ON i.id = r.message_id
+                  WHERE r.status = 'completed' AND i.raw = ?
+                ) ORDER BY s.rowid''', (raw, raw)).fetchall()
+        return [{**json.loads(row['payload']), 'id': row['id'], 'raw': row['raw'],
+                 'fingerprint': row['fingerprint']} for row in rows]
+
+    def claims(self, claim_type: str | None = None) -> list[dict]:
+        with self.connect() as db:
+            rows = (db.execute('SELECT payload FROM claim_state WHERE kind = ? ORDER BY rowid', (claim_type,))
+                    if claim_type else db.execute('SELECT payload FROM claim_state ORDER BY rowid'))
+            return [json.loads(row['payload']) for row in rows]
+
+    def latest_plan(self) -> dict | None:
+        with self.connect() as db:
+            row = db.execute('SELECT id, payload FROM plan_versions ORDER BY id DESC LIMIT 1').fetchone()
+        return {**json.loads(row['payload']), 'version': row['id']} if row else None
+
+    def commit_run(self, result: dict, duration: float, sources: list[dict], claims: list[dict],
+                   plan: dict | None = None, events: list[dict] | None = None) -> None:
+        run_id, message_id = result['run_id'], result['message_id']
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for source in sources:
+                payload = {key: value for key, value in source.items() if key not in {
+                    'id', 'raw', 'fingerprint', 'duplicate_of', 'run_id', 'message_id',
+                }}
+                db.execute('''INSERT INTO source_messages(id, message_id, run_id, fingerprint, raw, payload, duplicate_of)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)''', (source['id'], message_id, run_id, source['fingerprint'],
+                    source['raw'], json.dumps(payload, ensure_ascii=False), source.get('duplicate_of')))
+            for claim in claims:
+                payload = json.dumps(claim, ensure_ascii=False)
+                db.execute('''INSERT INTO claim_state(id, source_id, kind, status, reason, payload)
+                    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+                    status = excluded.status, reason = excluded.reason, payload = excluded.payload''',
+                    (claim['id'], claim['source_id'], claim['claim_type'], claim['status'], claim['reason'], payload))
+                if claim['source_id'].split('.')[0] == str(run_id):
+                    if claim['claim_type'] == 'fact':
+                        db.execute('INSERT INTO facts(message_id, payload) VALUES (?, ?)', (message_id, payload))
+                    elif claim['claim_type'] == 'constraint':
+                        db.execute('INSERT INTO constraints(message_id, payload) VALUES (?, ?)', (message_id, payload))
+            if plan is not None:
+                result['plan_version'] = db.execute('INSERT INTO plan_versions(run_id, payload) VALUES (?, ?)',
+                                                     (run_id, json.dumps(plan, ensure_ascii=False))).lastrowid
+            db.execute('''UPDATE execution_runs SET status = ?, duration_seconds = ?, error = ?,
+                       finished_at = CURRENT_TIMESTAMP WHERE id = ?''',
+                       (result['status'], duration, result['error'], run_id))
+            db.executemany('INSERT INTO decision_logs(run_id, message_id, event, payload) VALUES (?, ?, ?, ?)',
+                           [(run_id, message_id, entry['event'], json.dumps(entry['payload'], ensure_ascii=False))
+                            for entry in [{'event': 'ingestion', 'payload': result}, *(events or [])]])

@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic import AliasChoices, AnyHttpUrl, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -14,9 +15,12 @@ class Settings(BaseSettings):
     api_key: SecretStr | None = Field(
         default=None, validation_alias=AliasChoices("RELIEFOPS_API_KEY", "GROQ_API_KEY")
     )
-    model: str = Field(default="llama-3.1-8b-instant", min_length=1)
+    model: str = Field(default="openai/gpt-oss-120b", min_length=1)
     api_base_url: AnyHttpUrl = AnyHttpUrl("https://api.groq.com/openai/v1")
-    request_timeout: float = Field(default=35, gt=0, le=120)
+    reasoning_effort: Literal["low", "medium", "high", "none"] = "low"
+    json_mode: Literal["json_schema", "json_object"] = "json_schema"
+    request_timeout: float = Field(default=40, gt=0, le=120)
+    output_path: Path = ROOT / "runtime/output"
     database_path: Path = ROOT / "runtime/data/reliefops.sqlite3"
     initial_deadline: float = Field(default=120, gt=0, le=120)
     update_deadline: float = Field(default=60, gt=0, le=60)
@@ -24,7 +28,7 @@ class Settings(BaseSettings):
     model_retries: int = Field(default=1, ge=0, le=4)
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
-    @field_validator("database_path")
+    @field_validator("database_path", "output_path")
     @classmethod
     def resolve_database_path(cls, path: Path) -> Path:
         return ROOT / path

@@ -62,3 +62,24 @@ CREATE TABLE IF NOT EXISTS decision_logs (
     payload TEXT NOT NULL CHECK (json_valid(payload)),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS source_messages (
+    id TEXT PRIMARY KEY,
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    run_id INTEGER NOT NULL REFERENCES execution_runs(id),
+    fingerprint TEXT NOT NULL,
+    raw TEXT NOT NULL,
+    payload TEXT NOT NULL CHECK (json_valid(payload)),
+    duplicate_of TEXT REFERENCES source_messages(id)
+);
+
+CREATE INDEX IF NOT EXISTS source_fingerprint ON source_messages(fingerprint);
+
+CREATE TABLE IF NOT EXISTS claim_state (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL REFERENCES source_messages(id),
+    kind TEXT NOT NULL CHECK(kind IN ('fact', 'constraint', 'proposal')),
+    status TEXT NOT NULL,
+    reason TEXT,
+    payload TEXT NOT NULL CHECK (json_valid(payload))
+);

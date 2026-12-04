@@ -71,6 +71,7 @@ class ModelService:
         schema: type[T],
         deadline: float,
         call_limit: int | None,
+        validation_context: dict | None = None,
     ) -> T:
         if not self.settings.has_model_access:
             raise ModelConfigurationError("Set GROQ_API_KEY or RELIEFOPS_API_KEY for the configured provider.")
@@ -80,9 +81,18 @@ class ModelService:
             "messages": messages,
             "response_format": {"type": "json_object"},
         }
+        if self.settings.json_mode == "json_schema":
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": schema.__name__, "strict": False, "schema": schema.model_json_schema()},
+            }
+        if self.settings.reasoning_effort != "none" and self.settings.model.startswith("openai/gpt-oss-"):
+            payload["reasoning_effort"] = self.settings.reasoning_effort
         url = str(self.settings.api_base_url).rstrip("/") + "/chat/completions"
         key = self.settings.api_key.get_secret_value() if self.settings.api_key else ""
         headers = {"Authorization": f"Bearer {key}"} if key else {}
+        if key and any(key in message['content'] for message in messages):
+            raise ModelConfigurationError("The model API credential appears in the input. Remove it before submitting.")
 
         for attempt in range(self.settings.model_retries + 1):
             if monotonic() >= deadline:
@@ -101,9 +111,10 @@ class ModelService:
                 timeout = min(self.settings.request_timeout, deadline - monotonic())
                 async with asyncio.timeout(timeout):
                     response = await self.client.post(url, json=payload, headers=headers, timeout=timeout)
-                record.update(output=response.text, http_status=response.status_code)
+                output = response.text.replace(key, "[redacted]") if key else response.text
+                record.update(output=output, http_status=response.status_code)
                 try:
-                    body = response.json()
+                    body = json.loads(output)
                 except ValueError:
                     body = None
                 record.update(response_metadata(body))
@@ -114,7 +125,7 @@ class ModelService:
                 else:
                     try:
                         content = body["choices"][0]["message"]["content"]
-                        result = schema.model_validate_json(content)
+                        result = schema.model_validate_json(content, context=validation_context)
                     except (KeyError, IndexError, TypeError, ValidationError):
                         record.update(status="malformed_output", error="Provider response did not match the JSON schema.")
                         wait = 0

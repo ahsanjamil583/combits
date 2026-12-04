@@ -26,5 +26,11 @@ class RunResult(BaseModel):
     message_id: int
     status: Literal["completed", "failed"]
     inspection: InputInspection | None = None
+    source_count: int = 0
+    accepted_facts: int = 0
+    active_constraints: int = 0
+    affected_areas: list[Area] = []
+    rejected: int = 0
+    plan_version: int | None = None
     error_code: Literal["invalid_input", "model_unconfigured", "model_error", "deadline", "cancelled"] | None = None
     error: str | None = None

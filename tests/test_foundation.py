@@ -23,7 +23,10 @@ def settings_for(tmp_path: Path, **overrides) -> Settings:
     })
 
 
-def provider_result(content='{"language":"mixed"}') -> httpx.Response:
+def provider_result(request=None, content=None) -> httpx.Response:
+    if content is None:
+        raw = json.loads(request.content)['messages'][-1]['content']
+        content = json.dumps({'language': 'mixed', 'messages': [{'anchor': raw.strip()[:12]}]})
     return httpx.Response(200, json={
         "model": "reported-test-model",
         "usage": {"prompt_tokens": 17, "completion_tokens": 4, "total_tokens": 23},
@@ -40,7 +43,7 @@ def test_initial_and_update_preserve_input_and_provider_metadata(tmp_path):
     def provider(request):
         sent.append(json.loads(request.content))
         assert request.url.path == "/v1/chat/completions"
-        return provider_result()
+        return provider_result(request)
 
     transport = httpx.MockTransport(provider)
     first = asyncio.run(ingest("initial.txt", initial, settings, transport=transport))
@@ -59,7 +62,7 @@ def test_initial_and_update_preserve_input_and_provider_metadata(tmp_path):
     calls = store.calls()
     assert [call["number"] for call in calls] == [1, 2]
     assert all(call["area"] == "reading" and call["model"] == "reported-test-model" for call in calls)
-    assert json.loads(calls[0]["output"])["choices"][0]["message"]["content"] == '{"language":"mixed"}'
+    assert json.loads(json.loads(calls[0]["output"])["choices"][0]["message"]["content"])["language"] == "mixed"
     assert summarize_usage(calls)["reported_tokens"] == {
         "input_tokens": 34, "output_tokens": 8, "total_tokens": 46,
     }
@@ -68,8 +71,8 @@ def test_initial_and_update_preserve_input_and_provider_metadata(tmp_path):
 def test_rate_limit_retry_is_recorded_and_update_budget_stops_second_attempt(tmp_path):
     settings = settings_for(tmp_path, update_max_calls=1)
     rate_limited = httpx.Response(429, headers={"Retry-After": "0"}, text="Too many requests")
-    responses = iter([rate_limited, provider_result(), rate_limited])
-    transport = httpx.MockTransport(lambda request: next(responses))
+    responses = iter([False, True, False])
+    transport = httpx.MockTransport(lambda request: provider_result(request) if next(responses) else rate_limited)
 
     initial = asyncio.run(ingest("initial.txt", b"First message", settings, transport=transport))
     update = asyncio.run(ingest("update.txt", b"Second message", settings, transport=transport))
@@ -85,10 +88,10 @@ def test_rate_limit_retry_is_recorded_and_update_budget_stops_second_attempt(tmp
 
 def test_malformed_output_retries_and_keeps_reported_usage(tmp_path):
     settings = settings_for(tmp_path)
-    responses = iter([provider_result("not json"), provider_result()])
+    responses = iter(["not json", None])
     result = asyncio.run(ingest(
         "message.txt", b"Field notes", settings,
-        transport=httpx.MockTransport(lambda request: next(responses)),
+        transport=httpx.MockTransport(lambda request: provider_result(request, next(responses))),
     ))
     calls = Store(settings.database_path).calls()
     assert result.status == "completed"
@@ -112,7 +115,7 @@ def test_slow_request_is_cancelled_and_traced(tmp_path):
 
     async def slow_provider(request):
         await asyncio.sleep(3)
-        return provider_result()
+        return provider_result(request)
 
     result = asyncio.run(ingest(
         "message.txt", b"Road report", settings, transport=httpx.MockTransport(slow_provider)
