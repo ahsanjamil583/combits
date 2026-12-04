@@ -6,6 +6,7 @@ import httpx
 from backend.agents.reader import read_messages
 from backend.config import Settings
 from backend.database.store import Store
+from backend.planners.operation import generate
 from backend.schemas.execution import InputInspection, RunResult
 from backend.services.model import ModelConfigurationError, ModelError, ModelService
 from backend.services.resolution import collect_sources, resolve
@@ -27,6 +28,7 @@ async def ingest(
     result = RunResult(run_id=run_id, message_id=message_id, kind=kind, status="failed")
     sources = []
     claims = []
+    plan = None
     try:
         text = raw.decode("utf-8")
         if not text.strip().lstrip("\ufeff").strip():
@@ -57,6 +59,7 @@ async def ingest(
             result.source_count = len(sources)
             result.accepted_facts = sum(row['claim_type'] == 'fact' and row['status'] == 'accepted' for row in claims)
             result.active_constraints = sum(row['claim_type'] == 'constraint' and row['status'] == 'accepted' for row in claims)
+            plan = generate(claims, deadline)
             if monotonic() >= deadline:
                 raise TimeoutError
         result.status = "completed"
@@ -82,5 +85,6 @@ async def ingest(
             store.finish_run(result.model_dump(mode="json"), monotonic() - started)
         else:
             record = result.model_dump(mode='json')
-            store.commit_run(record, monotonic() - started, sources, claims)
+            store.commit_run(record, monotonic() - started, sources, claims, plan)
+            result.plan_version = record['plan_version']
     return result

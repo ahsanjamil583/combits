@@ -58,7 +58,7 @@ def test_initial_and_update_preserve_input_and_provider_metadata(tmp_path):
             ("initial.txt", initial), ("update.txt", update)
         ]
         assert db.execute("SELECT COUNT(*) FROM decision_logs").fetchone()[0] == 2
-        assert db.execute("SELECT COUNT(*) FROM plan_versions").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM plan_versions").fetchone()[0] == 2
     calls = store.calls()
     assert [call["number"] for call in calls] == [1, 2]
     assert all(call["area"] == "reading" and call["model"] == "reported-test-model" for call in calls)
