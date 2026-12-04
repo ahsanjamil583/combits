@@ -4,6 +4,7 @@ from backend.planners import medical, shelter, shifts
 from backend.planners.budget import Ledger
 from backend.planners.food import Food
 from backend.planners.inputs import COLLECTIONS, Inputs, Plan
+from backend.planners.inventory import Inventory
 from backend.planners.transport import Fleet
 from backend.validators.constraints import ConstraintEngine
 from backend.validators.invariants import check_plan
@@ -47,7 +48,7 @@ def generate(claims: list[dict], deadline: float, previous: dict | None = None, 
     food = Food(inputs, plan)
     medicines = medical.Medicines(inputs, plan)
     bedding_stock = {}
-    bedding_sources = set()
+    bedding_sources = Inventory()
     if not plan.days:
         shelter.allocate(inputs, plan, engine, tables)
         for area in ('food', 'medical', 'transport', 'budget', 'shifts'):
@@ -74,15 +75,28 @@ def finish(plan: Plan, engine: ConstraintEngine, tables: dict) -> dict:
                  procurement_cost=sum(row['procurement_cost'] for row in plan.rows('medicines')),
                  doctor_assignments=sum(row['status'] == 'scheduled' for row in plan.rows('appointments')))
     validation = engine.validate(tables | {'camps': tables['camp_schedule'] or tables['camps']}) + check_plan(plan, plan.inputs)
-    held = sorted({check['area'] for check in validation if check['area'] in plan.sections
-                   and check['status'] in {'violation', 'unresolved'} and check['hardness'] == 'hard'})
+    held = set()
+    for check in validation:
+        if check['status'] not in {'violation', 'unresolved'} or check['hardness'] != 'hard':
+            continue
+        area = COLLECTIONS.get(check.get('target'), check['area'])
+        if area in plan.sections:
+            held.add(area)
+        else:
+            # A hard global rule that cannot be interpreted is not a valid plan.
+            held.update(plan.sections)
     affected = set(held)
-    if 'transport' in affected or 'budget' in affected:
-        affected.update({'transport', 'food', 'medical', 'shelter'})
-    if 'shelter' in held:
-        affected.update({'food', 'medical', 'shifts'})
-    if 'shifts' in held:
-        affected.add('medical')
+    dependencies = {
+        'shelter': {'food', 'medical', 'transport', 'budget', 'shifts'},
+        'food': {'transport', 'budget'}, 'medical': {'transport', 'budget', 'shifts'},
+        'transport': {'food', 'medical', 'shelter', 'budget'},
+        'budget': {'food', 'medical', 'transport', 'shelter'}, 'shifts': {'medical'},
+    }
+    while True:
+        expanded = affected | {other for area in affected for other in dependencies[area]}
+        if expanded == affected:
+            break
+        affected = expanded
     for area, section in plan.sections.items():
         section['status'] = 'held' if area in affected else 'shortage' if section['shortages'] else 'planned'
     return plan.data() | {'priority_policy': PRIORITY, 'validation': validation,

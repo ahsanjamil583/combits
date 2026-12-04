@@ -1,0 +1,239 @@
+Field office | 08-10
+Initial survey: 20 displaced families, with 4 people in each family.
+
+Relief coordinator | 08-10
+The operation runs from 08-15 to 08-19 inclusive.
+
+Relief coordinator | 08-10
+When district family counts disagree, use the higher count.
+
+Relief coordinator | 08-10
+Each displaced family needs 2 kg of rations per day.
+
+Relief coordinator | 08-10
+No transfers between donor accounts.
+
+Shelter lead | 08-11
+Willow School holds 48 people.
+
+Shelter lead | 08-11
+Maple Centre holds 52 people.
+
+Shelter lead | 08-11
+Children are half the displaced population. Reserve a separate children section at both camps.
+
+Shelter lead | 08-11
+Each family needs one bedding kit at 10 credits.
+
+Accounts officer | 08-11
+Food Account has 600 credits committed for food only.
+
+Accounts officer | 08-11
+Food Account releases 360 credits on 08-15.
+
+Accounts officer | 08-11
+Food Account releases another 240 credits on 08-17.
+
+Accounts officer | 08-11
+Health Account has 250 credits available now for medical only.
+
+Accounts officer | 08-11
+Operations Account has 900 credits available now for shelter and transport only.
+
+Supplier Atlas | 08-10
+The old ration quote was 8 credits per kg.
+
+Supplier Atlas | 08-12
+Naya ration rate 3 credits per kg hai; purana rate khatam.
+
+Supplier Atlas | 08-12
+Dono camps par ration ki free delivery hai.
+
+Dispatch | 08-12
+Two Cargo Trucks each carry 40 kg at 8 credits per trip.
+
+Dispatch | 08-12
+One Clinic Van carries 15 kg at 5 credits per trip.
+
+Dispatch | 08-12
+The Clinic Van has a generator and a cold box.
+
+Dispatch | 08-12
+Willow School can be reached by Mill Road or Lake Road.
+
+Dispatch | 08-12
+Maple Centre is accessible by Lake Road.
+
+Dispatch | 08-12
+Mill Road is closed to all traffic.
+
+Clinic coordinator | 08-12
+Each person needs one clinic pack at 2 credits per pack.
+
+Clinic coordinator | 08-12
+Each clinic pack weighs 0.25 kg. Use a powered cold box for clinic packs.
+
+Clinic coordinator | 08-12
+Doctor Sana is available from 09:00 to 14:00 each day.
+
+Staff lead | 08-13
+There are 10 volunteers available.
+
+Staff lead | 08-13
+Both camps open from 08:00 to 16:00 with 4-hour shifts.
+
+Staff lead | 08-13
+At least 2 volunteers are needed per shift per camp. No worker exceeds 6 hours daily.
+
+Community organizer | 08-14
+Ab 24 displaced families hain, maine khud survey kiya.
+
+Field office | 08-08
+Earlier preliminary estimate was 16 displaced families.
+
+Field office | 08-09
+An older survey recorded 18 displaced families.
+
+Supplier Atlas | 08-07
+Historical ration quotation: 9 credits per kg; no longer valid.
+
+Supplier Atlas | 08-09
+Historical rate was 7 credits per kg; replaced by the latest quotation.
+
+Supplier Atlas | 08-11
+The intermediate ration quote of 5 credits per kg is now superseded by my 08-12 quote.
+
+Supplier Atlas | 08-08
+The earlier ration rate of 6 credits per kg is obsolete.
+
+Shelter lead | 08-14
+Willow School ki capacity 48 log hi hai, koi izafa nahin hua.
+
+Shelter lead | 08-14
+Maple Centre ki maximum capacity 52 people hai.
+
+Shelter lead | 08-14
+Confirm: separate children sections are required at both camps.
+
+Shelter lead | 08-14
+Bedding kit ka rate 10 credits per kit confirm hai.
+
+Field office | 08-14
+Confirmed survey estimate: 4 people per family.
+
+Community organizer | 08-14
+Final headcount confirmation: 24 families.
+
+Relief coordinator | 08-14
+Daily ration requirement remains 2 kg per family.
+
+Relief coordinator | 08-14
+Operation start date remains 08-15.
+
+Relief coordinator | 08-14
+Operation end date remains 08-19.
+
+Accounts officer | 08-14
+Food Account commitment remains 600 credits for food only; this is not a new donation.
+
+Accounts officer | 08-14
+Health Account is restricted to medical spending only.
+
+Accounts officer | 08-14
+Operations Account is restricted to shelter and transport spending only.
+
+Supplier Atlas | 08-14
+Ration ka current rate 3 credits per kg hi hai.
+
+Supplier Atlas | 08-14
+Free ration delivery to Willow School and Maple Centre is confirmed.
+
+Dispatch | 08-14
+Cargo Truck ki capacity 40 kg per vehicle hai.
+
+Dispatch | 08-14
+Clinic Van ki maximum load capacity 15 kg hai.
+
+Dispatch | 08-14
+Mill Road abhi bhi band hai.
+
+Dispatch | 08-14
+Lake Road is open to traffic.
+
+Clinic coordinator | 08-14
+Clinic pack ki price 2 credits per pack confirm hai.
+
+Clinic coordinator | 08-14
+Clinic packs must remain in a powered cold box.
+
+Clinic coordinator | 08-14
+Doctor Sana ki duty 09:00 se 14:00 tak hai.
+
+Staff lead | 08-14
+Available volunteer count remains 10; no additional volunteers have arrived.
+
+Staff lead | 08-14
+Every volunteer shift is 4 hours long.
+
+Staff lead | 08-14
+No volunteer may work more than 6 hours in a day.
+
+Visiting journalist | 08-14
+Can we photograph the welcome sign?
+
+Local photographer | 08-14
+Which camera lens looks better for landscapes?
+
+Press visitor | 08-14
+Please share the name of your newspaper editor.
+
+Community chat | 08-14
+Kal cricket match kis ne jeeta?
+
+School alumnus | 08-14
+Is the alumni reunion invitation ready?
+
+Neighbourhood chat | 08-14
+Does anyone know a good phone wallpaper?
+
+Local artist | 08-14
+I am choosing colours for a personal painting.
+
+Sports club | 08-14
+Our team logo needs a new design.
+
+Travel blogger | 08-14
+Can I photograph the sunset from the river bank?
+
+Book club | 08-14
+Which novel should we read next month?
+
+Local resident | 08-14
+Mera favourite song ka naam yaad nahin aa raha.
+
+Visitor | 08-14
+What is the spelling of the photographer’s surname?
+
+Alumni group | 08-14
+Who has last year’s graduation photographs?
+
+Music club | 08-14
+Our playlist for a private gathering is ready.
+
+Friend group | 08-14
+Kya kisi ne nayi comedy film dekhi hai?
+
+Art club | 08-14
+Please vote on the design of our private club poster.
+
+Local historian | 08-14
+What year was the old monument built?
+
+Chess group | 08-14
+Our online chess tournament has finished.
+
+Garden club | 08-14
+Which colour flowers look good in a home garden?
+
+Visiting journalist | 08-14
+Can I interview the photographer about camera settings?

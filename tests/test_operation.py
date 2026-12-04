@@ -160,8 +160,12 @@ def test_six_plans_and_live_updates(tmp_path):
     report = trace(store)
     assert [run['usage']['calls'] for run in report['runs']] == [1, 1, 1, 1, 0]
     assert report['cumulative_usage']['reported_tokens']['total_tokens'] == 152
-    assert set(item.name for item in settings.output_path.iterdir()) == {'final_plan.json', 'final_plan.txt', 'full_trace.json', 'full_trace.txt'}
+    assert set(item.name for item in settings.output_path.iterdir()) == {'final_plan.json', 'final_plan.txt', 'full_trace.json', 'full_trace.txt',
+                                                                                 'validation_report.json', 'rejected_messages.json', 'update_history.json'}
     assert json.loads((settings.output_path / 'final_plan.json').read_text(encoding='utf-8')) == store.latest_plan()
+    rejected = json.loads((settings.output_path / 'rejected_messages.json').read_text(encoding='utf-8'))
+    assert any(any(claim['status'] == 'rejected' for claim in row['claims']) for row in rejected)
+    assert json.loads((settings.output_path / 'update_history.json').read_text(encoding='utf-8'))[-1]['outcome'] == 'duplicate'
 
     async def read_api():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(settings)), base_url='http://test') as client:

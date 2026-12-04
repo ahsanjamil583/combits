@@ -1,6 +1,7 @@
 from math import ceil
 
 from backend.planners.inputs import Inputs, Plan, integer, number, strings
+from backend.planners.inventory import Inventory
 from backend.services.resolution import name_key
 
 
@@ -75,7 +76,8 @@ def allocate(inputs: Inputs, plan: Plan, engine, tables: dict, first=None) -> li
         groups = []
         for group in group_names:
             fraction, group_capacity = estimates.get(group, (0, None))
-            assigned = ceil(occupants * fraction)
+            assigned_before = (people or 0) - remaining_people
+            assigned = ceil((assigned_before + occupants) * fraction) - ceil(assigned_before * fraction)
             groups.append({'group': group, 'separate': group in separate, 'population': assigned,
                            'capacity': group_capacity if group_capacity is not None else assigned})
         ids = sorted(set(inputs.sources('camp_capacity', 'camp_group_capacity', 'camp_priority', entity=camp, day=first)
@@ -85,7 +87,10 @@ def allocate(inputs: Inputs, plan: Plan, engine, tables: dict, first=None) -> li
                'groups': groups, 'available_capacity': None if capacity is None else capacity - occupants,
                'priority': number(inputs.get('camp_priority', camp, first), 0), 'source_ids': ids,
                'rule': 'Keep households together, stay within camp capacity and reserve required separate areas.'}
-        failures = engine.candidate('camps', row, tables, partial=True)
+        # Validate cumulative dated occupancy against previous dates and current allocations.
+        history = plan.rows('camp_schedule') if first is not None else plan.rows('camps')
+        failures = engine.candidate('camps', row, tables | {'camps': history}, partial=True)
+        failures += engine.candidate('camp_schedule', row, tables, partial=True) if first is not None else []
         if failures or sum(group['population'] for group in groups if group['separate']) > occupants:
             plan.shortage('shelter', 'The proposed allocation cannot pass the camp rules.', camp=camp, date=label,
                           source_ids=ids, constraints=failures)
@@ -102,24 +107,21 @@ def allocate(inputs: Inputs, plan: Plan, engine, tables: dict, first=None) -> li
                  capacity=sum(row['capacity'] or 0 for row in plan.rows('camps')), camps=len(camps),
                  unallocated_families=None if families is None else remaining_families,
                  unallocated_people=None if people is None else remaining_people)
+    plan.summary('shelter', allocated_families=sum(row['families'] for row in plan.rows('camps')),
+                 allocated_people=sum(row['population'] for row in plan.rows('camps')))
     if remaining_families or remaining_people or not camps:
         plan.shortage('shelter', 'Shelter has unmet demand or no confirmed camp.', families=remaining_families,
                       people=remaining_people, date=label, source_ids=inputs.sources('camp_capacity', 'family_count', day=first))
     return sorted(plan.rows('camps'), key=lambda row: (-row['priority'], -row['population'], name_key(row['camp'])))
 
 
-def bedding(inputs: Inputs, plan: Plan, ledger, camps: list[dict], day, tables: dict, inventory: dict, stocks: set):
+def bedding(inputs: Inputs, plan: Plan, ledger, camps: list[dict], day, tables: dict, inventory: dict, stocks: Inventory):
     rate = number(inputs.get('bedding_per_family', day=day))
     price = number(inputs.get('bedding_price', day=day))
     if rate is None:
         plan.shortage('shelter', 'Bedding requirement is unspecified.')
         return
-    stock = inventory.get(None, 0)
-    for row in inputs.rows('bedding_stock', day=day):
-        amount = integer(row['value'])
-        if amount is not None and row['id'] not in stocks:
-            stocks.add(row['id'])
-            stock += amount
+    stock = int(stocks.refresh(inputs, 'bedding_stock', day, whole_units=True))
     for camp in camps:
         inputs.check()
         required = max(0, ceil(camp['families'] * rate) - inventory.get(camp['camp'], 0))
@@ -131,11 +133,17 @@ def bedding(inputs: Inputs, plan: Plan, ledger, camps: list[dict], day, tables: 
         ids = sorted(set(camp['source_ids'] + inputs.sources('bedding_stock', 'bedding_price', 'bedding_per_family', day=day)))
         if price is not None and required > from_stock:
             low, high = 0, required - from_stock
+            first_probe = True
             while low < high:
-                amount = (low + high + 1) // 2
+                inputs.check()
+                amount = high if first_probe else (low + high + 1) // 2
+                first_probe = False
                 expense = {'item': 'bedding', 'camp': camp['camp'], 'category': 'shelter',
                            'quantity': amount, 'cost': amount * price, 'source_ids': ids}
-                if ledger.quote([expense], day, tables) is not None:
+                candidate = {'camp': camp['camp'], 'date': inputs.label(day), 'required': required,
+                             'stock': from_stock, 'purchased': amount, 'cost': amount * price,
+                             'unfunded': required - from_stock - amount, 'source_ids': ids}
+                if not ledger.engine.candidate('bedding', candidate, tables, partial=True) and ledger.quote([expense], day, tables) is not None:
                     low = amount
                 else:
                     high = amount - 1
@@ -152,4 +160,4 @@ def bedding(inputs: Inputs, plan: Plan, ledger, camps: list[dict], day, tables: 
         if required > from_stock + purchased and day == plan.days[-1]:
             plan.shortage('shelter', 'Bedding stock or eligible funds are insufficient.', camp=camp['camp'],
                           units=required - from_stock - purchased, date=inputs.label(day), source_ids=ids)
-    inventory[None] = stock
+    stocks.consume_to(stock)

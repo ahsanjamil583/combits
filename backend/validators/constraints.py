@@ -24,44 +24,40 @@ def equal(actual, permitted):
     )
 
 
-def matches(row: dict, criteria: dict, context: dict | None = None) -> bool:
+def selector(row: dict, criteria: dict, context: dict | None = None):
+    """Three-valued matching: a definite mismatch wins; missing data is unknown."""
+    unknown = False
     for key, expected in criteria.items():
         actual = field(row, key)
-        if actual is MISSING:
-            return False
         if context is not None and isinstance(expected, str) and expected.startswith('$'):
             expected = field(context, expected[1:])
+        if actual is MISSING or actual is None or expected is MISSING:
+            unknown = True
+            continue
         if isinstance(expected, dict):
             operation, value = expected.get('op'), expected.get('value', MISSING)
             if operation in {'eq', 'neq'} and value is not MISSING:
-                passed = equal(actual, value)
-                if passed != (operation == 'eq'):
+                if equal(actual, value) != (operation == 'eq'):
                     return False
-                continue
-            if type(actual) not in (int, float) or type(value) not in (int, float):
-                return False
-            if not {'lt': actual < value, 'lte': actual <= value, 'gt': actual > value,
-                    'gte': actual >= value}.get(operation, False):
-                return False
+            elif operation in {'lt', 'lte', 'gt', 'gte'} and type(actual) in (int, float) and type(value) in (int, float):
+                if not {'lt': actual < value, 'lte': actual <= value, 'gt': actual > value,
+                        'gte': actual >= value}[operation]:
+                    return False
+            else:
+                unknown = True
             continue
         options = expected if isinstance(expected, list) else [expected]
         if not any(equal(actual, option) for option in options):
             return False
-    return True
+    return None if unknown else True
+
+
+def matches(row: dict, criteria: dict, context: dict | None = None) -> bool:
+    return selector(row, criteria, context) is True
 
 
 def unknown_selector(row: dict, criteria: dict) -> bool:
-    for key, expected in criteria.items():
-        actual = field(row, key)
-        if actual is MISSING or actual is None:
-            return True
-        if isinstance(expected, dict):
-            op, value = expected.get('op'), expected.get('value', MISSING)
-            if op not in {'eq', 'neq', 'lt', 'lte', 'gt', 'gte'} or value is MISSING:
-                return True
-            if op in {'lt', 'lte', 'gt', 'gte'} and (type(actual) not in (int, float) or type(value) not in (int, float)):
-                return True
-    return False
+    return selector(row, criteria) is None
 
 
 def evaluates(operator: str, actual, expected):
@@ -102,17 +98,38 @@ class ConstraintEngine:
         self.inputs = inputs
         self.rules = [row for row in inputs.rules if row['operator'] not in PRECEDENCE]
 
-    def scoped(self, rule: dict, row: dict) -> bool:
+    def scope_state(self, rule: dict, row: dict):
+        uncertain = False
         if rule['effective'] or rule['expires']:
             day = self.inputs.date(row.get('date'))
-            if day is not None and not self.inputs.applicable(rule, day):
+            if day is None:
+                uncertain = True
+            elif any(rule.get(key) and self.inputs.date(rule[key]) is None for key in ('effective', 'expires')):
+                uncertain = True
+            elif not self.inputs.applicable(rule, day):
                 return False
         names = [row.get(key) for key in ('entity', 'camp', 'fund', 'vehicle', 'worker', 'item', 'route')]
-        return (not rule['entity'] or any(equal(name, rule['entity']) for name in names)
-                or rule['match']) and matches(row, rule['match'])
+        if rule['entity'] and not rule['match'] and not any(equal(name, rule['entity']) for name in names):
+            if any(name is not None for name in names):
+                return False
+            uncertain = True
+        match = selector(row, rule['match'])
+        if match is False:
+            return False
+        return None if uncertain or match is None else True
+
+    def scoped(self, rule: dict, row: dict) -> bool:
+        return self.scope_state(rule, row) is True
+
+    def applicability(self, rule: dict, row: dict):
+        scope = self.scope_state(rule, row)
+        condition = selector(row, rule['when'])
+        if scope is False or condition is False:
+            return False
+        return None if scope is None or condition is None else True
 
     def applies(self, rule: dict, row: dict) -> bool:
-        return self.scoped(rule, row) and matches(row, rule['when'])
+        return self.applicability(rule, row) is True
 
     def issue(self, rule: dict, actual, reason: str, **extra):
         return {'constraint_id': rule['id'], 'source_id': rule['source_id'], 'evidence': rule['evidence'],
@@ -129,7 +146,8 @@ class ConstraintEngine:
         if rule['operator'] == 'dependency':
             expected = rule['value']
             if isinstance(expected, dict) and expected.get('target') in tables and isinstance(expected.get('match'), dict):
-                passed = any(matches(candidate, expected['match'], row) for candidate in tables[expected['target']])
+                states = [selector(candidate, expected['match'], row) for candidate in tables[expected['target']]]
+                passed = True if True in states else None if None in states else False
             else:
                 passed = None
         else:
@@ -148,6 +166,8 @@ class ConstraintEngine:
             if any(entry is MISSING or isinstance(entry, (dict, list)) for entry in key) or type(value) not in (int, float):
                 return [self.issue(rule, None, 'Aggregate needs numeric values and complete grouping keys.', status='unresolved')]
             groups[key].append(value)
+        if not groups and rule['operator'] == 'sum_min' and not rule['group_by'] and not rule['when'] and not rule['match'] and not rule['entity']:
+            groups[()] = []
         failures = []
         for key, values in groups.items():
             total = sum(values)
@@ -159,15 +179,18 @@ class ConstraintEngine:
     def candidate(self, table: str, row: dict, tables: dict, *, partial=False) -> list[dict]:
         blocked = []
         for rule in self.rules:
-            if (rule['target'] == table and rule['hardness'] == 'hard' and self.scoped(rule, row)
-                and unknown_selector(row, rule['when'])):
-                blocked.append(self.issue(rule, None, 'The condition cannot be checked from this record.', status='unresolved'))
+            self.inputs.check()
+            if rule['hardness'] != 'hard':
                 continue
-            if rule['hardness'] != 'hard' or not self.applies(rule, row):
-                continue
+            state = self.applicability(rule, row)
             if rule['target'] != table:
-                if rule['area'] == COLLECTIONS.get(table) and rule['target'] not in COLLECTIONS:
+                if rule['area'] == COLLECTIONS.get(table) and rule['target'] not in COLLECTIONS and state is not False:
                     blocked.append(self.issue(rule, None, 'The affected operation cannot be checked against the active rule.', status='unresolved'))
+                continue
+            if state is None:
+                blocked.append(self.issue(rule, None, 'The scope or condition cannot be checked from this record.', status='unresolved'))
+                continue
+            if state is False:
                 continue
             if any(rule.get(key) and self.inputs.date(rule[key]) is None for key in ('effective', 'expires')):
                 blocked.append(self.issue(rule, None, 'The effective time of this hard rule is unresolved.', status='unresolved'))
@@ -188,7 +211,7 @@ class ConstraintEngine:
         for rule in self.rules:
             self.inputs.check()
             target = rule['target']
-            unknown = [row for row in tables.get(target, []) if self.scoped(rule, row) and unknown_selector(row, rule['when'])]
+            unknown = [row for row in tables.get(target, []) if self.applicability(rule, row) is None]
             applicable = [row for row in tables.get(target, []) if self.applies(rule, row)]
             if target not in tables or rule['operator'] == 'unresolved' or any(
                 rule.get(key) and self.inputs.date(rule[key]) is None for key in ('effective', 'expires')
