@@ -1,7 +1,8 @@
+import re
 from collections import deque
 
 from backend.planners.inputs import AREAS, COLLECTIONS, Inputs, clock, number, strings
-from backend.services.resolution import name_key
+from backend.services.resolution import name_key, vehicle_kind
 from backend.validators.constraints import ConstraintEngine, equal
 
 DEPENDENCIES = {
@@ -13,7 +14,7 @@ DEPENDENCIES = {
 PERSONNEL = {'worker_max_hours', 'camp_open', 'camp_close', 'doctor_available_from', 'doctor_available_until',
              'doctor_available_dates', 'doctor_camps', 'doctor_max_hours'}
 ACTION_TARGETS = {
-    'ship': 'trips', 'deliver': 'trips', 'shipment': 'trips', 'trip': 'trips', 'transport': 'trips',
+    'ship': 'trips', 'send': 'trips', 'load': 'trips', 'deliver': 'trips', 'shipment': 'trips', 'trip': 'trips', 'transport': 'trips',
     'transfer': 'transfers', 'fund_transfer': 'transfers', 'spend': 'purchases', 'purchase': 'purchases',
     'assign': 'assignments', 'schedule': 'assignments', 'shift': 'assignments',
     'allocate': 'camps', 'placement': 'camps', 'distribute': 'distributions',
@@ -22,7 +23,8 @@ ACTION_TARGETS = {
 
 def area_changes(old: list[dict], new: list[dict]) -> tuple[list[str], list[str], bool]:
     def active(rows):
-        return {row['id']: row for row in rows if row['status'] == 'accepted' and row['claim_type'] != 'proposal'}
+        return {row['id']: row for row in rows if row['claim_type'] != 'proposal' and (
+            row['status'] == 'accepted' or row['claim_type'] == 'constraint' and row['status'] == 'unresolved')}
     before, after = active(old), active(new)
     changed = list((before | after)[key] for key in sorted(before.keys() ^ after.keys()))
     direct = set()
@@ -72,13 +74,24 @@ def trip_checks(proposal, row, inputs, plan, tables, day):
     cargo = number(row.get('cargo_kg', row.get('weight_kg', row.get('load_kg'))))
     kind = row.get('vehicle_kind')
     vehicle = row.get('vehicle')
-    candidates = [entry for entry in tables['vehicles'] if (not kind or equal(entry['vehicle_kind'], kind)) and
-                  (not vehicle or equal(entry['vehicle'], vehicle)) and entry['available'] and entry['capacity_kg']]
-    if (kind or vehicle) and not candidates:
-        problems.append(builtin(proposal, 'The requested vehicle type is unavailable or has no confirmed capacity.',
-                                vehicle or kind, [entry['vehicle'] for entry in tables['vehicles'] if entry['available']],
-                                [source for entry in tables['vehicles'] for source in entry['source_ids']]))
-    scope = row.get('cargo_scope')
+    if isinstance(kind, str):
+        kind = row['vehicle_kind'] = vehicle_kind(kind)
+    item = row.get('item') or row.get('cargo_item') or row.get('cargo')
+    if isinstance(item, str):
+        row['item'] = 'ration' if name_key(item) in {'ration', 'rations'} else item
+    matched = [entry for entry in tables['vehicles'] if (not kind or equal(entry['vehicle_kind'], kind)) and
+               (not vehicle or equal(entry['vehicle'], vehicle) or equal(entry['vehicle_kind'], vehicle))]
+    if matched and all(entry['available'] == 0 for entry in matched):
+        problems.append(builtin(proposal, 'The requested vehicle type is confirmed unavailable.', vehicle or kind, 0,
+                                [source for entry in matched for source in entry['source_ids']]))
+    candidates = [entry for entry in matched if entry['capacity_kg']]
+    scope = row.get('cargo_scope', row.get('quantity_scope'))
+    if not scope and re.search(r'\b(?:whole|all|entire|full|poora|saara)\b[^.!?]{0,55}\b(?:month|week|operation|period|ration|rations|mahina)\b',
+                               proposal['evidence'], re.IGNORECASE):
+        scope = 'whole stated period'
+        row['cargo_scope'] = scope
+    if scope and not row.get('item') and re.search(r'\brations?\b', proposal['evidence'], re.IGNORECASE):
+        row['item'] = 'ration'
     scoped_ration = isinstance(scope, str) and ('ration' in scope.casefold() or equal(row.get('item'), 'ration'))
     if cargo is None and scoped_ration:
         area = plan.get('areas', {}).get('food', {}).get('summary', {})
@@ -117,9 +130,19 @@ def evaluate_proposals(claims: list[dict], incoming: set[str], previous: dict | 
         if proposal['claim_type'] != 'proposal' or proposal['source_id'] not in incoming:
             continue
         inputs.check()
+        if proposal.get('grounded') is False:
+            proposal.update(status='unresolved', reason='The extracted source quotation could not be verified.', checks=[])
+            decisions.append(proposal)
+            continue
         action = proposal['action'].strip().casefold().replace(' ', '_')
-        target = action if action in COLLECTIONS else ACTION_TARGETS.get(action)
         row = dict(proposal['record'])
+        provided = row.get('target')
+        target = action if action in COLLECTIONS else ACTION_TARGETS.get(action)
+        if target is None and isinstance(provided, str):
+            label = provided.strip().casefold().replace(' ', '_')
+            target = label if label in COLLECTIONS else ACTION_TARGETS.get(label)
+        if target is None:
+            target = ACTION_TARGETS.get(action.partition('_')[0])
         constraint_day = inputs.date(row.get('date'))
         day = constraint_day or (inputs.days()[0] if inputs.days() else None)
         problems = []
@@ -129,6 +152,7 @@ def evaluate_proposals(claims: list[dict], incoming: set[str], previous: dict | 
             if target == 'trips':
                 problems.extend(trip_checks(proposal, row, inputs, current, tables, day))
             if target == 'transfers':
+                row['action'] = 'transfer'
                 explicit = [rule for rule in engine.rules if rule['target'] == 'transfers' and rule['hardness'] == 'hard']
                 if not explicit and not row.get('authorization'):
                     accounts = [entry for entry in tables['funds'] if entry['fund'] in (row.get('from_fund'), row.get('to_fund'))]

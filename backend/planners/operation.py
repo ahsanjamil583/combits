@@ -15,41 +15,53 @@ PRIORITY = (
 )
 
 
-def generate(claims: list[dict], deadline: float, previous: dict | None = None, staff_only=False) -> dict:
+def generate(claims: list[dict], deadline: float, previous: dict | None = None, staff_only=False,
+             affected: list[str] | None = None) -> dict:
     inputs = Inputs(claims, deadline)
     plan = Plan(inputs)
     if staff_only and previous is not None:
         for area in ('shelter', 'food', 'transport', 'medical', 'budget'):
             plan.sections[area] = deepcopy(previous['areas'][area])
-        plan.rows('appointments').clear()
-        prior_medical = plan.sections['medical']
-        prior_medical['shortages'] = [row for row in prior_medical['shortages'] if row.get('item') or not row.get('date')]
-        camps = sorted(plan.rows('camps'), key=lambda row: (-row['priority'], -row['population'], row['camp'].casefold()))
+        for table, area in COLLECTIONS.items():
+            plan.sections[area]['tables'].setdefault(table, [])
+        clinical = affected is None or 'medical' in affected
+        if clinical:
+            plan.rows('appointments').clear()
+            prior_medical = plan.sections['medical']
+            prior_medical['shortages'] = [row for row in prior_medical['shortages'] if row.get('item') or not row.get('date')]
+        else:
+            plan.rows('assignments').extend(row for row in previous['areas']['shifts']['tables']['assignments'] if row['role'] == 'doctor')
         tables = {table: plan.rows(table) for table in COLLECTIONS}
         engine = ConstraintEngine(inputs)
         for day in plan.days:
-            medical.doctors(inputs, plan, day, camps, engine, tables)
+            dated = [row for row in plan.rows('camp_schedule') if row['date'] == inputs.label(day)]
+            camps = sorted(dated or plan.rows('camps'), key=lambda row: (-row['priority'], -row['population'], row['camp'].casefold()))
+            if clinical:
+                medical.doctors(inputs, plan, day, camps, engine, tables)
             shifts.volunteers(inputs, plan, day, camps, engine, tables)
         return finish(plan, engine, tables)
     tables = {table: plan.rows(table) for table in COLLECTIONS}
     engine = ConstraintEngine(inputs)
     ledger = Ledger(inputs, plan, engine)
     fleet = Fleet(inputs, plan, engine)
-    camps = shelter.allocate(inputs, plan, engine, tables)
     food = Food(inputs, plan)
+    medicines = medical.Medicines(inputs, plan)
+    bedding_stock = {}
+    bedding_sources = set()
     if not plan.days:
+        shelter.allocate(inputs, plan, engine, tables)
         for area in ('food', 'medical', 'transport', 'budget', 'shifts'):
             plan.shortage(area, 'The operation dates are unavailable or inconsistent. Dated actions are held.')
-    for index, day in enumerate(plan.days):
+    for day in plan.days:
         inputs.check()
-        if index == 0:
-            medical.supplies(inputs, plan, day, camps, fleet, ledger, engine, tables)
+        camps = shelter.allocate(inputs, plan, engine, tables, day)
+        medicines.day(day, camps, fleet, ledger, engine, tables)
         food.day(day, camps, fleet, ledger, engine, tables)
-        if index == 0:
-            shelter.bedding(inputs, plan, ledger, camps, day, tables)
+        shelter.bedding(inputs, plan, ledger, camps, day, tables, bedding_stock, bedding_sources)
         medical.doctors(inputs, plan, day, camps, engine, tables)
         shifts.volunteers(inputs, plan, day, camps, engine, tables)
     ledger.finish()
+    medicines.finish()
     food.finish()
     fleet.finish(plan.sections['food']['summary']['required_kg'])
     return finish(plan, engine, tables)
@@ -61,10 +73,17 @@ def finish(plan: Plan, engine: ConstraintEngine, tables: dict) -> dict:
                  estimated_required_cost=sum(row['estimated_required_cost'] or 0 for row in plan.rows('medicines')),
                  procurement_cost=sum(row['procurement_cost'] for row in plan.rows('medicines')),
                  doctor_assignments=sum(row['status'] == 'scheduled' for row in plan.rows('appointments')))
-    validation = engine.validate(tables) + check_plan(plan, plan.inputs)
+    validation = engine.validate(tables | {'camps': tables['camp_schedule'] or tables['camps']}) + check_plan(plan, plan.inputs)
     held = sorted({check['area'] for check in validation if check['area'] in plan.sections
                    and check['status'] in {'violation', 'unresolved'} and check['hardness'] == 'hard'})
+    affected = set(held)
+    if 'transport' in affected or 'budget' in affected:
+        affected.update({'transport', 'food', 'medical', 'shelter'})
+    if 'shelter' in held:
+        affected.update({'food', 'medical', 'shifts'})
+    if 'shifts' in held:
+        affected.add('medical')
     for area, section in plan.sections.items():
-        section['status'] = 'held' if area in held else 'shortage' if section['shortages'] else 'planned'
+        section['status'] = 'held' if area in affected else 'shortage' if section['shortages'] else 'planned'
     return plan.data() | {'priority_policy': PRIORITY, 'validation': validation,
                           'status': 'review_required' if held else 'shortages' if any(section['shortages'] for section in plan.sections.values()) else 'validated'}

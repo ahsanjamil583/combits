@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 from time import monotonic
 
 import httpx
@@ -66,10 +67,13 @@ async def process(filename, raw, settings, store, started, transport):
             else:
                 known = sorted({(entity['kind'], entity['name']) for source in previous_sources
                                 if not source['duplicate_of'] for entity in source['entities']})
+                context = {'entities': known[:90], 'fact_entities': sorted({(claim['property'], claim['entity'])
+                           for claim in previous_claims if claim['claim_type'] == 'fact' and claim['status'] == 'accepted'
+                           and claim.get('entity')})[:110]}
                 async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
                     extraction = await read_messages(
                         ModelService(settings, store, client), text=text, run_id=run_id,
-                        deadline=deadline, call_limit=limit, context={'entities': known[:120]},
+                        deadline=deadline, call_limit=limit, context=context,
                     )
                 result.inspection = InputInspection(language=extraction.language)
                 sources = collect_sources(extraction, text, run_id, previous_sources)
@@ -85,18 +89,23 @@ async def process(filename, raw, settings, store, started, transport):
             result.active_constraints = sum(row['claim_type'] == 'constraint' and row['status'] == 'accepted' for row in claims)
             direct, affected, only_staff = area_changes(previous_claims, claims)
             if previous_plan is None or affected:
-                plan = generate(claims, deadline, previous_plan, only_staff)
+                plan = generate(claims, deadline, previous_plan, only_staff, affected)
                 result.affected_areas = [Area(area) for area in (affected if previous_plan is not None else plan['areas'])]
                 result.differences = {
                     area: {'previous': (previous_plan or {}).get('areas', {}).get(area, {}).get('summary'),
                            'current': section['summary'], 'previous_status': (previous_plan or {}).get('areas', {}).get(area, {}).get('status'),
-                           'current_status': section['status']}
+                           'current_status': section['status'],
+                           'changed_tables': {table: {'previous_rows': len(old), 'current_rows': len(rows)}
+                                              for table, rows in section['tables'].items()
+                                              if rows != (old := (previous_plan or {}).get('areas', {}).get(area, {}).get('tables', {}).get(table, []))}}
                     for area, section in plan['areas'].items() if section != (previous_plan or {}).get('areas', {}).get(area)
                 }
                 events.append({'event': 'planning', 'payload': {'direct_areas': direct,
                                'recalculated_areas': result.affected_areas, 'differences': result.differences,
                                'priority_policy': plan['priority_policy'], 'validation': plan['validation'],
                                'shortages': {area: section['shortages'] for area, section in plan['areas'].items()}}})
+                for area in result.affected_areas:
+                    events.append({'event': 'area_decisions', 'payload': plan['areas'][area]})
                 if previous_plan is not None and not result.differences and all(
                     plan[key] == previous_plan.get(key) for key in ('operation_dates', 'validation', 'status')
                 ):
@@ -115,6 +124,9 @@ async def process(filename, raw, settings, store, started, transport):
             if monotonic() >= deadline:
                 raise TimeoutError
         result.status = "completed"
+        record = result.model_dump(mode='json')
+        store.commit_run(record, monotonic() - started, sources, claims, plan, events, deadline)
+        result.plan_version = record['plan_version']
     except UnicodeDecodeError:
         result.error_code = "invalid_input"
         result.error = "The input file is not valid UTF-8."
@@ -125,18 +137,21 @@ async def process(filename, raw, settings, store, started, transport):
         result.error_code = "model_error"
         result.error = str(exc)
     except TimeoutError:
+        result.status = 'failed'
+        result.outcome = None
         result.error_code = "deadline"
         result.error = "Execution deadline reached."
     except asyncio.CancelledError:
         result.error_code = "cancelled"
         result.error = "Execution cancelled."
         raise
+    except sqlite3.Error:
+        result.status = 'failed'
+        result.outcome = None
+        result.error_code = 'persistence'
+        result.error = 'SQLite could not commit the candidate update.'
     finally:
         if result.status == "failed":
             result.inspection = None
             store.finish_run(result.model_dump(mode="json"), monotonic() - started)
-        else:
-            record = result.model_dump(mode='json')
-            store.commit_run(record, monotonic() - started, sources, claims, plan, events)
-            result.plan_version = record['plan_version']
     return result

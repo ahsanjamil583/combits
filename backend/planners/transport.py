@@ -2,7 +2,16 @@ from collections import Counter
 from math import ceil
 
 from backend.planners.inputs import Inputs, Plan, integer, number, strings
-from backend.services.resolution import name_key
+from backend.services.resolution import name_key, vehicle_kind
+
+
+def equipment(value) -> list[str]:
+    reported = {name_key(item).replace('-', '_').replace(' ', '_') for item in strings(value)}
+    if {'generator', 'cold_box'}.issubset(reported):
+        reported.add('powered_cold_box')
+    if 'powered_cold_box' in reported:
+        reported.add('cold_box')
+    return sorted(reported)
 
 
 class Fleet:
@@ -19,11 +28,12 @@ class Fleet:
                               source_ids=vehicle['source_ids'])
 
     def vehicle(self, name: str, day) -> dict:
-        return {'vehicle': name, 'vehicle_kind': self.inputs.get('vehicle_kind', name, day),
+        described = self.inputs.get('vehicle_kind', name, day, name)
+        return {'vehicle': name, 'vehicle_kind': vehicle_kind(described) if isinstance(described, str) else None,
                 'capacity_kg': number(self.inputs.get('vehicle_capacity_kg', name, day)),
                 'available': integer(self.inputs.get('vehicle_count', name, day)),
                 'cost': number(self.inputs.get('vehicle_trip_cost', name, day)),
-                'capabilities': strings(self.inputs.get('vehicle_capabilities', name, day)),
+                'capabilities': equipment(self.inputs.get('vehicle_capabilities', name, day)),
                 'routes': strings(self.inputs.get('vehicle_routes', name, day)),
                 'trips_per_vehicle_day': integer(self.inputs.get('vehicle_trips_per_day', name, day), 1),
                 'source_ids': self.inputs.sources('vehicle_capacity_kg', 'vehicle_count', 'vehicle_trip_cost',
@@ -37,11 +47,11 @@ class Fleet:
         return [route for route in options if self.inputs.get('closed_route', route, day) is not True]
 
     def allowed_kinds(self, camp: str, day) -> list[str]:
-        kinds = strings(self.inputs.get('allowed_vehicle_kinds', camp, day))
+        kinds = [vehicle_kind(kind) for kind in strings(self.inputs.get('allowed_vehicle_kinds', camp, day))]
         test_row = {'camp': camp, 'date': self.inputs.label(day)}
         for rule in self.engine.rules:
             if rule['target'] == 'trips' and rule['property'] == 'vehicle_kind' and rule['operator'] == 'allowed' and self.engine.applies(rule, test_row):
-                allowed = strings(rule['value'])
+                allowed = [vehicle_kind(kind) for kind in strings(rule['value'])]
                 kinds = [kind for kind in kinds if kind in allowed] if kinds else allowed
         return kinds
 
@@ -89,6 +99,15 @@ class Fleet:
 
     def finish(self, food_demand: float | None):
         own = [row for row in self.plan.rows('trips') if row['mode'] == 'fleet']
+        for fact in self.inputs.facts:
+            if fact['property'] in {'closed_route', 'allowed_vehicle_kinds', 'vehicle_routes'}:
+                self.plan.rows('route_restrictions').append({'property': fact['property'], 'entity': fact['entity'],
+                    'value': fact['value'], 'effective': fact['effective'], 'source_ids': [fact['id']], 'evidence': fact['evidence']})
+        for rule in self.engine.rules:
+            if rule['target'] == 'trips' and rule['property'] in {'route', 'vehicle_kind'}:
+                self.plan.rows('route_restrictions').append({'property': rule['property'], 'entity': rule['entity'],
+                    'operator': rule['operator'], 'value': rule['value'], 'effective': rule['effective'],
+                    'source_ids': [rule['id']], 'evidence': rule['evidence']})
         for vehicle in self.plan.rows('vehicles'):
             capacity = vehicle['capacity_kg']
             if capacity:
@@ -156,7 +175,7 @@ def deliver(*, plan: Plan, fleet: Fleet, ledger, engine, tables: dict, day, camp
             bought += buy
             landed += amount
             remaining = max(0, required - landed)
-            spent += round(buy * (price or 0), 2)
+            spent += sum(expense['cost'] for _, _, expense in quote if expense['category'] == category)
             progressed = True
             break
         if not progressed:

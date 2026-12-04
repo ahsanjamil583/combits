@@ -128,7 +128,7 @@ export function App() {
           <nav className="breadcrumbs" aria-label="Breadcrumb"><span>{page.group}</span><ChevronRight size={14} aria-hidden="true" /><strong>{page.label}</strong></nav></div>
         <div className="topbar-actions">
           <span className={`connection ${health ? 'online' : health === null ? 'offline' : ''}`} role="status" title={health && !health.model_configured ? 'Backend connected. Model credential missing.' : undefined}>
-            <i />{health ? 'Backend connected' : health === null ? 'Backend unavailable' : 'Checking backend'}</span>
+            <i aria-hidden="true" /><span className="connection-copy">{health ? 'Backend connected' : health === null ? 'Backend unavailable' : 'Checking backend'}</span></span>
           <button type="button" className="icon-button" aria-label="Refresh data" title="Refresh data" onClick={reload} disabled={loading}><RefreshCw size={17} /></button>
           {active !== 'messages' && <button className="primary" type="button" onClick={goToUpload}><CloudUpload size={17} /><span>Upload messages</span></button>}
         </div>

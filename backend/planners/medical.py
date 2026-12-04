@@ -1,21 +1,40 @@
+from collections import defaultdict
 from math import ceil
 
 from backend.planners.inputs import Inputs, Plan, clock, hhmm, integer, number, strings
-from backend.planners.transport import deliver
+from backend.planners.transport import deliver, equipment
 from backend.services.resolution import name_key
 
 
-def supplies(inputs: Inputs, plan: Plan, day, camps: list[dict], fleet, ledger, engine, tables):
-    names = inputs.entities('medicine_price', 'units_per_person', 'units_per_family', 'medicine_quantity', 'medicine_capabilities')
-    for name in names:
+class Medicines:
+    def __init__(self, inputs: Inputs, plan: Plan):
+        self.inputs, self.plan = inputs, plan
+        self.names = inputs.entities('medicine_price', 'units_per_person', 'units_per_family', 'medicine_quantity', 'medicine_capabilities')
+        self.landed = defaultdict(float)
+        self.stock = defaultdict(float)
+        self.cost = defaultdict(float)
+        self.specs = {}
+        self.stock_sources = set()
+
+    def day(self, day, camps: list[dict], fleet, ledger, engine, tables):
+        for name in self.names:
+            self.schedule(name, day, camps, fleet, ledger, engine, tables)
+
+    def schedule(self, name: str, day, camps: list[dict], fleet, ledger, engine, tables):
+        inputs, plan = self.inputs, self.plan
         inputs.check()
         rate = number(inputs.get('units_per_person', name, day))
         family_rate = number(inputs.get('units_per_family', name, day))
-        quantity = integer(inputs.get('medicine_quantity', name, day))
+        demand_rows = inputs.rows('medicine_quantity', name, day)
+        explicit = [row for row in demand_rows if not row['scope']]
+        quantity = integer(inputs.get('medicine_quantity', name, day)) if explicit else None
+        scoped_demand = {name_key(str(row['scope']['camp'])): integer(row['value'], 0) for row in demand_rows if row['scope'].get('camp')}
+        if quantity is None and scoped_demand:
+            quantity = sum(scoped_demand.values())
         price = number(inputs.get('medicine_price', name, day))
         unit_weight = number(inputs.get('cargo_unit_weight_kg', name, day))
         total_weight = number(inputs.get('cargo_weight_kg', name, day))
-        capabilities = strings(inputs.get('medicine_capabilities', name, day))
+        capabilities = equipment(inputs.get('medicine_capabilities', name, day))
         for rule in inputs.rules:
             if rule['target'] == 'trips' and rule['property'] == 'capabilities' and rule['operator'] == 'requires':
                 probe = {'item': name, 'category': 'medical', 'date': inputs.label(day)}
@@ -29,44 +48,58 @@ def supplies(inputs: Inputs, plan: Plan, day, camps: list[dict], fleet, ledger, 
             quantity = ceil(max((shelter.get('population') or 0) * (rate or 0), (shelter.get('families') or 0) * (family_rate or 0)))
         if unit_weight is None and total_weight is not None and quantity:
             unit_weight = total_weight / quantity
-        stock = integer(inputs.get('medicine_stock', name, day), 0)
-        remaining = quantity
-        total_delivered = 0
-        total_cost = 0
-        if quantity is None:
-            plan.shortage('medical', 'Medicine quantity or patient count is unknown.', item=name, source_ids=ids)
-        elif not unit_weight and quantity:
-            plan.shortage('medical', 'No confirmed cargo weight. Medicine dispatch is held.', item=name, quantity=quantity, source_ids=ids)
+        for stock in inputs.rows('medicine_stock', name, day):
+            count = integer(stock['value'])
+            if count is not None and stock['id'] not in self.stock_sources:
+                self.stock_sources.add(stock['id'])
+                self.stock[name] += count
+        self.specs[name] = {'item': name, 'required': quantity, 'unit_price': price, 'unit_weight_kg': unit_weight,
+                            'estimated_required_cost': None if quantity is None or price is None else round(quantity * price, 2),
+                            'required_capabilities': capabilities, 'source_ids': ids}
         if unit_weight and quantity:
+            remaining = quantity
             for camp in camps:
-                by_rate = (rate is not None or family_rate is not None)
-                demand = ceil(max(camp['population'] * (rate or 0), camp['families'] * (family_rate or 0))) if by_rate else 0
-                if not by_rate:
-                    assigned = [row for row in inputs.rows('medicine_quantity', name, day)
-                                if name_key(str(row['scope'].get('camp', ''))) == name_key(camp['camp'])]
-                    demand = sum(integer(row['value'], 0) for row in assigned)
-                required = min(remaining, demand)
+                # Site-specific quantities govern. District-wide stock without a site split is
+                # assigned by the documented camp priority and confirmed population.
+                demand = (scoped_demand.get(name_key(camp['camp']), 0) if scoped_demand else
+                          ceil(max(camp['population'] * (rate or 0), camp['families'] * (family_rate or 0)))
+                          if rate is not None or family_rate is not None else camp['population'])
+                allocated = min(remaining, demand)
+                remaining -= allocated
+                key = (name, camp['camp'])
+                required = max(0, allocated - self.landed[key])
                 if not required:
                     continue
                 row = {'item': name, 'camp': camp['camp'], 'date': inputs.label(day), 'required': required,
                        'required_capabilities': capabilities, 'source_ids': sorted(set(ids + camp['source_ids']))}
                 landed = deliver(plan=plan, fleet=fleet, ledger=ledger, engine=engine, tables=tables, day=day,
-                                 camp=camp['camp'], item=name, category='medical', required=required, ready_stock=stock,
+                                 camp=camp['camp'], item=name, category='medical', required=required, ready_stock=self.stock[name],
                                  price=price, unit_kg=unit_weight, capabilities=capabilities, source_ids=row['source_ids'],
                                  whole_units=True, destination_table='medical_deliveries', destination_record=row)
-                total_delivered += landed['delivered']
-                remaining -= required
-                stock = landed['stock']
-                total_cost += landed['procurement_cost']
+                self.landed[key] += landed['delivered']
+                self.stock[name] = landed['stock']
+                self.cost[name] += landed['procurement_cost']
                 plan.rows('medical_deliveries').append(row | {'delivered': landed['delivered'], 'unmet': landed['unmet']})
-        plan.rows('medicines').append({'item': name, 'required': quantity, 'delivered': total_delivered,
-                                        'unit_price': price, 'unit_weight_kg': unit_weight,
-                                        'estimated_required_cost': None if quantity is None or price is None else round(quantity * price, 2),
-                                        'procurement_cost': round(total_cost, 2), 'remaining_stock': stock,
-                                        'required_capabilities': capabilities, 'source_ids': ids})
-        if quantity is not None and quantity > total_delivered:
-            plan.shortage('medical', 'Medicine delivery remains unconfirmed or unmet.', item=name,
-                          quantity=quantity - total_delivered, source_ids=ids)
+
+    def finish(self):
+        for rule in self.inputs.rules:
+            if rule['target'] == 'trips' and rule['property'] == 'capabilities' and rule['operator'] == 'requires' and (
+                rule['area'] == 'medical' or rule['match'].get('item') or rule['match'].get('category') == 'medical'
+            ):
+                self.plan.rows('medical_restrictions').append({'item': rule['match'].get('item') or rule['entity'],
+                    'required_capabilities': rule['value'], 'effective': rule['effective'], 'source_ids': [rule['id']],
+                    'evidence': rule['evidence']})
+        for name, entry in self.specs.items():
+            delivered = sum(value for (item, _), value in self.landed.items() if item == name)
+            self.plan.rows('medicines').append(entry | {'delivered': delivered, 'procurement_cost': round(self.cost[name], 2),
+                                                       'remaining_stock': self.stock[name]})
+            required = entry['required']
+            if required is None or required > delivered:
+                reason = ('Medicine quantity or patient count is unknown.' if required is None else
+                          'No confirmed cargo weight. Medicine dispatch is held.' if not entry['unit_weight_kg'] else
+                          'Medicine delivery remains unconfirmed or unmet.')
+                self.plan.shortage('medical', reason, item=name, quantity=None if required is None else required - delivered,
+                                   source_ids=entry['source_ids'])
 
 
 def doctors(inputs: Inputs, plan: Plan, day, camps: list[dict], engine, tables: dict):
@@ -99,8 +132,13 @@ def doctors(inputs: Inputs, plan: Plan, day, camps: list[dict], engine, tables: 
             if not starts or not ends:
                 continue
             since, until = max(starts), min(ends)
-            if maximum is not None:
-                until = min(until, since + int(maximum * 60))
+            matched = [rule for rule in engine.rules if rule['target'] == 'assignments' and rule['property'] == 'hours'
+                       and rule['operator'] in {'max', 'sum_max'} and rule['hardness'] == 'hard'
+                       and engine.applies(rule, doctor_row | {'camp': name})]
+            limits = [value for value in [maximum, *(number(rule['value']) for rule in matched)] if value is not None]
+            if limits:
+                until = min(until, since + int(min(limits) * 60))
+                doctor_row['source_ids'] = sorted(set(doctor_row['source_ids'] + [rule['id'] for rule in matched]))
             if since < until:
                 candidates.append((name, since, until))
         if candidates and not allowed:

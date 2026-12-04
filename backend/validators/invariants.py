@@ -11,7 +11,7 @@ def result(area, prop, status, reason, source_ids=(), **fields):
 
 def check_plan(plan: Plan, inputs: Inputs) -> list[dict]:
     issues = []
-    for camp in plan.rows('camps'):
+    for camp in plan.rows('camp_schedule') or plan.rows('camps'):
         capacity = camp['capacity']
         if capacity is None and camp['population'] or capacity is not None and camp['population'] > capacity:
             issues.append(result('shelter', 'capacity', 'violation', 'Occupancy exceeds confirmed camp capacity.',

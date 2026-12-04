@@ -1,15 +1,36 @@
 import json
+import re
 from collections import defaultdict
 from datetime import date, timedelta
 
 from backend.schemas.reading import Extraction, fingerprint, message_spans
+from backend.services.normalization import normalize_constraints, normalize_date, normalize_facts
 
 AUTHORITY = {'unknown': 0, 'reporter': 1, 'operator': 2, 'authority': 3, 'owner': 4}
 PRECEDENCE = {'prefer_max', 'prefer_min', 'prefer_source'}
+RESTRICTED_FACTS = {'fund_commitment', 'fund_release', 'permitted_categories', 'closed_route', 'vehicle_capacity_kg',
+                    'allowed_vehicle_kinds', 'vehicle_capabilities', 'worker_max_hours'}
+VEHICLE_PROPERTIES = {'vehicle_capacity_kg', 'vehicle_count', 'vehicle_kind', 'vehicle_trip_cost',
+                      'vehicle_capabilities', 'vehicle_trips_per_day', 'vehicle_routes'}
+RULE_KEYS = {
+    'vehicle_capabilities': ('trips', 'capabilities'), 'vehicle_kind': ('trips', 'vehicle_kind'),
+    'vehicle_capacity_kg': ('trips', 'cargo_kg'), 'closed_route': ('trips', 'route'),
+    'camp_capacity': ('camps', 'population'), 'separate_sections': ('camps', 'groups'),
+    'shift_staff_min': ('slots', 'staff'), 'transfers': ('transfers', 'action'),
+}
 
 
 def name_key(value: str) -> str:
     return ' '.join(value.casefold().split())
+
+
+def vehicle_kind(value: str) -> str:
+    normalized = name_key(value).replace('-', ' ').replace('_', ' ')
+    words = normalized.split()
+    for kind in ('pickup', 'truck', 'van', 'boat', 'tractor', 'bus', 'helicopter', 'motorcycle', 'ambulance'):
+        if kind in words or f'{kind}s' in words:
+            return kind
+    return normalized
 
 
 def parse_date(value: str | None, year: int = 2000) -> date | None:
@@ -37,31 +58,55 @@ def effective_date(value: str | None, sent: str | None) -> str | None:
 def collect_sources(extraction: Extraction, raw: str, run_id: int, previous: list[dict] | None = None) -> list[dict]:
     chronology = [source.get('date') or source.get('inferred_date') for source in previous or []]
     last = max((value for value in chronology if parse_date(value)), key=temporal_key, default=None)
-    return [
-        {'id': f'{run_id}.{index}', 'raw': body, 'fingerprint': fingerprint(body),
-         'inferred_date': last if message.date is None else None,
-         **message.model_dump(mode='json')}
-        for index, (message, body) in enumerate(zip(extraction.messages, message_spans(extraction.messages, raw)), 1)
-    ]
+    sources = []
+    for index, (message, body) in enumerate(zip(extraction.messages, message_spans(extraction.messages, raw)), 1):
+        record = message.model_dump(mode='json')
+        for key in ('facts', 'constraints', 'proposals'):
+            for item, parsed in zip(record[key], getattr(message, key)):
+                item['grounded'] = parsed._grounded
+        sources.append(record | {'id': f'{run_id}.{index}', 'raw': body, 'fingerprint': fingerprint(body),
+                                 'inferred_date': last if message.date is None else None, 'date': normalize_date(message.date, body)})
+    return sources
 
 
 def claim_rows(sources: list[dict]) -> list[dict]:
     claims = []
+    camps = {item['entity'] for source in sources if not source.get('duplicate_of') for item in source['facts']
+             if item['property'] == 'camp_capacity' and item['entity'] and item.get('grounded', True)}
     for source in sources:
         if source.get('duplicate_of'):
             continue
-        for kind, key in (('fact', 'facts'), ('constraint', 'constraints'), ('proposal', 'proposals')):
-            for index, claim in enumerate(source[key], 1):
+        group_vehicle = ''
+        facts = normalize_facts(source)
+        constraints = normalize_constraints(source, facts, camps)
+        sent_date = normalize_date(source['date'], source['raw'])
+        for kind, items in (('fact', facts), ('constraint', constraints), ('proposal', source['proposals'])):
+            for index, claim in enumerate(items, 1):
                 parsed = dict(claim)
+                if kind == 'fact' and parsed['property'] in VEHICLE_PROPERTIES:
+                    if parsed['property'] == 'vehicle_kind' and isinstance(parsed['value'], str):
+                        group_vehicle = parsed['entity'] or parsed['value'].replace('_', ' ')
+                        parsed['value'] = vehicle_kind(parsed['value'])
+                    if not parsed['entity'] and group_vehicle:
+                        parsed['entity'] = group_vehicle
+                if kind == 'constraint':
+                    canonical = RULE_KEYS.get(parsed['property'])
+                    if canonical and parsed['target'] in {'', canonical[0]}:
+                        parsed['target'], parsed['property'] = canonical
+                    if parsed['target'] == 'transfers' and parsed['property'] == 'action':
+                        if parsed['operator'] == 'forbidden' and parsed['value'] in ('all', True):
+                            parsed['value'] = 'transfer'
+                    if parsed['target'] == 'facts' and parsed['property'] == 'family_count' and parsed['operator'] == 'max' and not isinstance(parsed['value'], (float, int)):
+                        parsed['operator'] = 'prefer_max'
                 if 'effective' in parsed:
-                    relative_base = source['date'] or source.get('inferred_date')
+                    relative_base = sent_date or source.get('inferred_date')
                     parsed['effective'] = effective_date(parsed['effective'], relative_base)
                     parsed['expires'] = effective_date(parsed['expires'], relative_base)
                     if source.get('inferred_date') and claim.get('effective', None) != parsed['effective']:
                         parsed['date_basis'] = 'Relative date anchored to the last known message date in this session.'
                 claims.append({
                     **parsed, 'id': f'{source["id"]}.{kind}.{index}', 'source_id': source['id'],
-                    'claim_type': kind, 'sender': source['sender'], 'sent': source['date'], 'inferred_date': source.get('inferred_date'),
+                    'claim_type': kind, 'sender': source['sender'], 'sent': sent_date, 'inferred_date': source.get('inferred_date'),
                     'authority': source['authority'], 'status': 'unresolved' if kind == 'proposal' else 'accepted',
                     'reason': 'Proposal awaiting validation.' if kind == 'proposal' else 'Source evidence accepted.',
                 })
@@ -70,7 +115,7 @@ def claim_rows(sources: list[dict]) -> list[dict]:
 
 def temporal_key(value: str | None) -> tuple:
     parsed = parse_date(value)
-    return (parsed.month, parsed.day, parsed.year if len(value) > 5 else 0) if parsed else (0, 0, 0)
+    return (parsed.year, parsed.month, parsed.day) if parsed else (0, 0, 0)
 
 
 def source_order(claim: dict) -> tuple:
@@ -108,7 +153,10 @@ def apply_precedence(group: list[dict], rules: list[dict]) -> tuple[dict, str]:
             if all(row is newest_correction or name_key(row['sender'] or '') == name_key(newest_correction['sender'] or '')
                    or AUTHORITY[newest_correction['authority']] >= AUTHORITY[row['authority']] for row in group):
                 return newest_correction, 'explicit replacement with sufficient authority'
-    return max(group, key=lambda row: (AUTHORITY[row['authority']], row['kind'] == 'fact', source_order(row))), 'authority, evidence type and recency'
+    if latest['property'] in RESTRICTED_FACTS:
+        return max(group, key=lambda row: (AUTHORITY[row['authority']], row['kind'] == 'fact', source_order(row))), 'source authority, evidence type and recency'
+    return max(group, key=lambda row: (row['kind'] == 'fact', row['authority'] != 'unknown', source_order(row),
+                                       AUTHORITY[row['authority']])), 'evidence type and recency among attributed reports'
 
 
 def resolve(sources: list[dict]) -> list[dict]:
@@ -116,6 +164,9 @@ def resolve(sources: list[dict]) -> list[dict]:
     rules = [row for row in claims if row['claim_type'] == 'constraint']
     rule_groups = defaultdict(list)
     for row in rules:
+        if row.get('grounded') is False:
+            row.update(status='unresolved', reason='The extracted source quotation could not be verified.')
+            continue
         key = (*identity(row), row['target'], json.dumps(row['match'], sort_keys=True),
                json.dumps(row['when'], sort_keys=True), row['operator'], tuple(row['group_by']))
         rule_groups[key].append(row)
@@ -135,20 +186,48 @@ def resolve(sources: list[dict]) -> list[dict]:
     for row in claims:
         if row['claim_type'] != 'fact':
             continue
-        if row['kind'] == 'unknown' or row['value'] is None:
+        if row.get('grounded') is False:
+            row.update(status='unresolved', reason='The extracted source quotation could not be verified.')
+        elif row['kind'] == 'unknown' or row['value'] is None:
             row.update(status='unresolved', reason='Source does not establish a usable value.')
+        elif row['property'] == 'population' and not population_grounded(row):
+            row.update(status='unresolved', reason='The population estimate is not explicitly stated. Calculate it from supported family figures instead.')
         elif row['effective'] and parse_date(row['effective']) is None:
             row.update(status='unresolved', reason='Effective date cannot be resolved from the source date.')
         else:
             groups[(*identity(row), row['effective'], row['expires'])].append(row)
     for group in groups.values():
-        winner, rule = apply_precedence(group, active_rules)
-        if len(group) > 1:
-            winner['reason'] = f'Selected by {rule}.'
+        latest_replacement = {}
+        for row in sorted(group, key=source_order):
+            if row['supersedes'] and row['sender']:
+                latest_replacement[name_key(row['sender'])] = row
+        competing = []
         for row in group:
+            replacement = latest_replacement.get(name_key(row['sender'] or ''))
+            if replacement is not None and source_order(row) < source_order(replacement):
+                row.update(status='stale', reason=f'The same source explicitly replaced this claim in {replacement["id"]}.')
+            else:
+                competing.append(row)
+        winner, rule = apply_precedence(competing, active_rules)
+        if len(competing) > 1:
+            winner['reason'] = f'Selected by {rule}.'
+        for row in competing:
             if row is winner:
                 continue
             equal = row['value'] == winner['value']
             status = 'duplicate' if equal else 'stale' if winner['supersedes'] or source_order(row) < source_order(winner) else 'conflicting'
             row.update(status=status, reason=f'{winner["id"]} governs this value under {rule}.')
     return claims
+
+
+def population_grounded(row: dict) -> bool:
+    value = row['value']
+    if type(value) not in (int, float):
+        return False
+    text = re.sub(r'(?<=\d),(?=\d{3}\b)', '', row['evidence'])
+    sources = [float(token) for token in re.findall(r'\b\d+(?:\.\d+)?\b', text)]
+    if value in sources:
+        return True
+    numerals = {'one': 1, 'ek': 1, 'two': 2, 'do': 2, 'three': 3, 'teen': 3, 'four': 4, 'char': 4,
+                'five': 5, 'paanch': 5, 'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10}
+    return any(numerals.get(word) == value for word in re.findall(r'\b[a-z]+\b', text.casefold()))

@@ -19,7 +19,7 @@ def trace(store: Store) -> dict:
         changes = grouped.get(run['id'], {})
         runs.append(run | {'usage': summarize_usage(real_calls), 'model_areas': sorted({call['area'] for call in real_calls}),
                            'affected_areas': changes.get('affected_areas', []), 'rejected': changes.get('rejected', 0),
-                           'differences': changes.get('differences', {}), 'outcome': changes.get('outcome', run['status'])})
+                           'differences': changes.get('differences', {}), 'outcome': changes.get('outcome') or run['status']})
     return {'runs': runs, 'model_calls': calls, 'events': events, 'cumulative_usage': summarize_usage(calls)}
 
 
@@ -44,7 +44,7 @@ def messages(store: Store) -> list[dict]:
             status, reason = 'unresolved', 'No operational claim was extracted from this message.'
         output.append({key: value for key, value in source.items() if key not in ('facts', 'constraints', 'proposals')}
                       | {'status': status, 'reason': reason, 'claims': claims})
-    return output + store.unsplit_messages()
+    return sorted([*output, *store.unsplit_messages()], key=lambda item: (item['run_id'], int(item['id'].partition('.')[2] or 0)))
 
 
 def compact(value) -> str:

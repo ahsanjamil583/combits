@@ -1,12 +1,14 @@
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 
 from backend.planners.inputs import Inputs, Plan, number, strings
+from backend.services.resolution import name_key, source_order
 
 
-def cents(value) -> int:
-    return int((Decimal(str(value)) * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+def cents(value, *, expense=False) -> int:
+    rounding = ROUND_CEILING if expense else ROUND_HALF_UP
+    return int((Decimal(str(round(value, 8))) * 100).quantize(Decimal('1'), rounding=rounding))
 
 
 @dataclass
@@ -36,15 +38,31 @@ class Ledger:
             allowed = strings(inputs.get('permitted_categories', name, first))
             releases = []
             release_sources = []
-            for row in inputs.rows('fund_release', name, first):
+            selected = {}
+            for row in inputs.index.get('fund_release', []):
+                if name_key(row['entity']) != name_key(name):
+                    continue
+                key = row['scope'].get('release_date')
+                if not isinstance(key, (str, type(None))):
+                    key = 'unknown'
+                effective = inputs.date(row['effective'])
+                if row['effective'] and effective is None:
+                    plan.shortage('budget', 'A cash release has no confirmed effective date.', fund=name, source_ids=[row['id']])
+                    continue
+                ordering = (effective or date.min, source_order(row))
+                if key not in selected or ordering > selected[key][0]:
+                    selected[key] = (ordering, row)
+            for release, (_, row) in selected.items():
                 quantity = number(row['value'])
                 if quantity is None:
                     continue
-                release = row['scope'].get('release_date')
                 release_date = inputs.date(release)
                 if release is not None and release_date is None:
                     plan.shortage('budget', 'A cash release date is unknown.', source_ids=[row['id']], fund=name)
                     continue
+                effective = inputs.date(row['effective'])
+                if effective and (release_date is None or effective > release_date):
+                    release_date = effective
                 releases.append((release_date, cents(quantity)))
                 release_sources.append(row['id'])
             if not allowed:
@@ -65,7 +83,8 @@ class Ledger:
         reserved = {pool.name: 0 for pool in self.pools}
         entries = []
         for expense in expenses:
-            cost = cents(expense['cost'])
+            cost = cents(expense['cost'], expense=True)
+            total_cost = cost
             if cost == 0:
                 row = expense | {'fund': None, 'date': self.inputs.label(day), 'amount': 0}
                 if self.engine.candidate('purchases', row, tables):
@@ -77,8 +96,10 @@ class Ledger:
                 if not amount:
                     continue
                 row = expense | {'fund': pool.name, 'date': self.inputs.label(day), 'cost': amount / 100,
+                                 'funded_quantity': round(expense['quantity'] * amount / total_cost, 8),
                                  'source_ids': sorted(set(expense.get('source_ids', []) + pool.sources)),
-                                 'fund_categories': strings(self.inputs.get('permitted_categories', pool.name, day)) or pool.categories}
+                                 'fund_categories': strings(self.inputs.get('permitted_categories', pool.name, day)) or pool.categories,
+                                 'rule': 'Use only eligible cash released by the purchase date.'}
                 issued = [posted for _, _, posted in entries]
                 if self.engine.candidate('purchases', row, tables | {'purchases': [*tables['purchases'], *issued]}):
                     continue

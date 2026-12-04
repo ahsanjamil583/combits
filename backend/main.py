@@ -43,7 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(503, "Unable to read the upload or access the database.") from exc
         finally:
             await file.close()
-        statuses = {None: 200, "invalid_input": 422, "model_unconfigured": 503, "deadline": 504}
+        statuses = {None: 200, "invalid_input": 422, "model_unconfigured": 503, "deadline": 504, 'persistence': 503}
         return JSONResponse(result.model_dump(mode="json"), status_code=statuses.get(result.error_code, 502))
 
     def session() -> Store:

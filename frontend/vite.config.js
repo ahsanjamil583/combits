@@ -8,4 +8,5 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: { proxy, strictPort: true },
   preview: { proxy },
+  build: { rollupOptions: { output: { manualChunks: { charts: ['recharts'] } } } },
 })

@@ -3,6 +3,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic
 
 from backend.schemas.execution import Area
 
@@ -112,9 +113,10 @@ class Store:
 
     def sources(self) -> list[dict]:
         with self.connect() as db:
-            rows = db.execute('SELECT * FROM source_messages ORDER BY rowid').fetchall()
+            rows = db.execute('''SELECT s.*, m.filename FROM source_messages s JOIN messages m ON m.id = s.message_id
+                ORDER BY s.rowid''').fetchall()
         return [{**json.loads(row['payload']), **{key: row[key] for key in (
-            'id', 'run_id', 'message_id', 'raw', 'fingerprint', 'duplicate_of',
+            'id', 'run_id', 'message_id', 'raw', 'fingerprint', 'duplicate_of', 'filename',
         )}} for row in rows]
 
     def duplicate_sources(self, raw: bytes) -> list[dict]:
@@ -164,11 +166,14 @@ class Store:
                              'reason': row['error']} for row in rows]
 
     def commit_run(self, result: dict, duration: float, sources: list[dict], claims: list[dict],
-                   plan: dict | None = None, events: list[dict] | None = None) -> None:
+                   plan: dict | None = None, events: list[dict] | None = None,
+                   deadline: float = float('inf')) -> None:
         run_id, message_id = result['run_id'], result['message_id']
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             for source in sources:
+                if monotonic() >= deadline:
+                    raise TimeoutError('Transaction deadline reached.')
                 payload = {key: value for key, value in source.items() if key not in {
                     'id', 'raw', 'fingerprint', 'duplicate_of', 'run_id', 'message_id',
                 }}
@@ -176,6 +181,8 @@ class Store:
                     VALUES (?, ?, ?, ?, ?, ?, ?)''', (source['id'], message_id, run_id, source['fingerprint'],
                     source['raw'], json.dumps(payload, ensure_ascii=False), source.get('duplicate_of')))
             for claim in claims:
+                if monotonic() >= deadline:
+                    raise TimeoutError('Transaction deadline reached.')
                 payload = json.dumps(claim, ensure_ascii=False)
                 db.execute('''INSERT INTO claim_state(id, source_id, kind, status, reason, payload)
                     VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
@@ -195,3 +202,5 @@ class Store:
             db.executemany('INSERT INTO decision_logs(run_id, message_id, event, payload) VALUES (?, ?, ?, ?)',
                            [(run_id, message_id, entry['event'], json.dumps(entry['payload'], ensure_ascii=False))
                             for entry in [{'event': 'ingestion', 'payload': result}, *(events or [])]])
+            if monotonic() >= deadline:
+                raise TimeoutError('Transaction deadline reached.')

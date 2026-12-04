@@ -1,4 +1,4 @@
-import { Activity, Banknote, ClipboardCheck, ClipboardList, FileDown, FileText, HeartPulse,
+import { Banknote, ClipboardCheck, ClipboardList, FileDown, FileText, HeartPulse,
   LayoutDashboard, ScrollText, Soup, Tent, Truck, UsersRound } from 'lucide-react'
 
 export const groups = [
@@ -23,4 +23,3 @@ export const groups = [
 ]
 
 export const pages = Object.fromEntries(groups.flatMap(group => group.items.map(item => [item.id, { ...item, group: group.label }])))
-export const brandIcon = Activity

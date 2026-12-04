@@ -72,6 +72,7 @@ class ModelService:
         deadline: float,
         call_limit: int | None,
         validation_context: dict | None = None,
+        max_completion_tokens: int | None = None,
     ) -> T:
         if not self.settings.has_model_access:
             raise ModelConfigurationError("Set GROQ_API_KEY or RELIEFOPS_API_KEY for the configured provider.")
@@ -88,6 +89,8 @@ class ModelService:
             }
         if self.settings.reasoning_effort != "none" and self.settings.model.startswith("openai/gpt-oss-"):
             payload["reasoning_effort"] = self.settings.reasoning_effort
+        if max_completion_tokens is not None:
+            payload['max_completion_tokens'] = max_completion_tokens
         url = str(self.settings.api_base_url).rstrip("/") + "/chat/completions"
         key = self.settings.api_key.get_secret_value() if self.settings.api_key else ""
         headers = {"Authorization": f"Bearer {key}"} if key else {}
@@ -122,12 +125,27 @@ class ModelService:
                     record.update(status="http_error", error=f"Model provider returned HTTP {response.status_code}.")
                     if response.status_code == 429 or response.status_code >= 500:
                         wait = retry_delay(response.headers.get("retry-after"), attempt)
+                    elif response.status_code == 400 and payload['response_format']['type'] == 'json_schema':
+                        provider_error = body.get('error', {}) if isinstance(body, dict) else {}
+                        code = provider_error.get('code') if isinstance(provider_error, dict) else None
+                        detail = provider_error.get('message', '') if isinstance(provider_error, dict) else ''
+                        if code == 'json_validate_failed' or isinstance(detail, str) and any(
+                            term in detail.lower() for term in ('json_schema', 'response_format', 'json schema')
+                        ):
+                            schema_prompt = 'Return JSON conforming to this schema: ' + json.dumps(schema.model_json_schema(), separators=(',', ':'))
+                            payload = payload | {'response_format': {'type': 'json_object'},
+                                                 'messages': [{'role': 'system', 'content': schema_prompt}, *messages]}
+                            wait = 0
                 else:
                     try:
-                        content = body["choices"][0]["message"]["content"]
+                        choice = body['choices'][0]
+                        if choice.get('finish_reason') == 'length':
+                            raise ValueError('The provider reached its output limit.')
+                        content = choice['message']['content']
                         result = schema.model_validate_json(content, context=validation_context)
-                    except (KeyError, IndexError, TypeError, ValidationError):
-                        record.update(status="malformed_output", error="Provider response did not match the JSON schema.")
+                    except (AttributeError, KeyError, IndexError, TypeError, ValueError, ValidationError) as exc:
+                        error = str(exc) if isinstance(exc, ValueError) and str(exc) == 'The provider reached its output limit.' else 'Provider response did not match the JSON schema.'
+                        record.update(status="malformed_output", error=error)
                         wait = 0
                     else:
                         record["status"] = "success"

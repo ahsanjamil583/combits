@@ -142,3 +142,74 @@ def test_health_and_upload_without_credentials(tmp_path):
     assert response.json()["status"] == "failed"
     assert "GROQ_API_KEY" in response.json()["error"]
     assert Store(settings.database_path).calls() == []
+
+
+def test_groq_payload_and_trace_hide_authorization(tmp_path):
+    credential = 'test-credential-not-a-production-token'
+    settings = settings_for(tmp_path, model='openai/gpt-oss-120b', api_key=credential)
+    modes = []
+
+    def provider(request):
+        sent = json.loads(request.content)
+        assert sent['reasoning_effort'] == 'low'
+        assert request.headers['Authorization'] == f'Bearer {credential}'
+        modes.append(sent['response_format']['type'])
+        if len(modes) == 1:
+            return httpx.Response(400, json={'error': {'code': 'json_validate_failed', 'message': 'schema rejected'},
+                                             'credential': credential})
+        return provider_result(request)
+
+    result = asyncio.run(ingest('file.txt', b'Operational field data', settings, transport=httpx.MockTransport(provider)))
+    assert result.status == 'completed'
+    assert modes == ['json_schema', 'json_object']
+    calls = Store(settings.database_path).calls()
+    assert credential not in json.dumps(calls)
+    assert '[redacted]' in calls[0]['output']
+    assert calls[0]['total_tokens'] is None
+    assert calls[1]['total_tokens'] == 23
+
+
+def test_concurrent_ingest_returns_conflict(tmp_path):
+    settings = settings_for(tmp_path)
+
+    async def request_api():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(settings)), base_url='http://test') as client:
+            return await client.post('/api/ingest', files={'file': ('upload.txt', b'Arrival notice')})
+
+    with Store(settings.database_path).exclusive_run():
+        assert asyncio.run(request_api()).status_code == 409
+
+
+def test_truncated_response_does_not_commit_partial_plan(tmp_path):
+    settings = settings_for(tmp_path, model_retries=0)
+
+    def provider(request):
+        response = provider_result(request).json()
+        response['choices'][0]['finish_reason'] = 'length'
+        return httpx.Response(200, json=response)
+
+    result = asyncio.run(ingest('file.txt', b'These are field notes', settings, transport=httpx.MockTransport(provider)))
+    store = Store(settings.database_path)
+    assert result.status == 'failed' and store.latest_plan() is None
+    assert 'output limit' in store.calls()[0]['error']
+
+
+def test_grounding_preserves_boundaries_and_withholds_unverified_claim(tmp_path):
+    settings = settings_for(tmp_path)
+    raw = b'1\nNorthern Desk\nField office has 20 families.\n2\nVolunteer Board\nEight volunteers are available.\n'
+    payload = {'language': 'english', 'messages': [
+        {'anchor': '20 families', 'sender': 'Northern Desk', 'facts': [
+            {'area': 'reading', 'property': 'family_count', 'value': 20, 'evidence': '20 families'},
+            {'area': 'reading', 'property': 'population', 'value': 500, 'evidence': '500 people'},
+        ]},
+        {'anchor': 'volunteers are available', 'sender': 'Volunteer Board', 'authority': 'coordinator', 'facts': [
+            {'area': 'shifts', 'property': 'volunteer_count', 'value': 8, 'evidence': 'Eight volunteers'},
+        ]},
+    ]}
+    transport = httpx.MockTransport(lambda request: provider_result(request, json.dumps(payload)))
+    result = asyncio.run(ingest('notes.txt', raw, settings, transport=transport))
+    store = Store(settings.database_path)
+    sources = store.sources()
+    assert result.status == 'completed' and sources[1]['raw'].startswith('2\nVolunteer Board')
+    assert ''.join(item['raw'] for item in sources).encode() == raw
+    assert next(row for row in store.claims('fact') if row['property'] == 'population')['status'] == 'unresolved'

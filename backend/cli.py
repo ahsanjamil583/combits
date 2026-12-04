@@ -31,7 +31,8 @@ def main() -> int:
             if event['run_id'] == result.run_id:
                 print(json.dumps(event, indent=2))
         print(json.dumps({
-            'run_usage': [{'run_id': run['id'], 'kind': run['kind'], 'usage': run['usage']} for run in report['runs']],
+            'run_usage': [{'run_id': run['id'], 'kind': run['kind'], 'duration_seconds': run['duration_seconds'],
+                           'usage': run['usage']} for run in report['runs']],
             'cumulative_usage': report['cumulative_usage'],
         }, indent=2))
         return int(result.status != "completed")

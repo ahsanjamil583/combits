@@ -6,15 +6,15 @@ from backend.services.resolution import AUTHORITY, name_key, parse_date, source_
 
 AREAS = ('shelter', 'food', 'transport', 'medical', 'budget', 'shifts')
 COLLECTIONS = {
-    'camps': 'shelter', 'bedding': 'shelter', 'distributions': 'food', 'procurement': 'food',
-    'vehicles': 'transport', 'trips': 'transport', 'fleet_requirements': 'transport',
-    'medicines': 'medical', 'medical_deliveries': 'medical', 'appointments': 'medical',
+    'camps': 'shelter', 'camp_schedule': 'shelter', 'bedding': 'shelter', 'distributions': 'food', 'procurement': 'food',
+    'vehicles': 'transport', 'trips': 'transport', 'fleet_requirements': 'transport', 'route_restrictions': 'transport',
+    'medicines': 'medical', 'medical_deliveries': 'medical', 'appointments': 'medical', 'medical_restrictions': 'medical',
     'funds': 'budget', 'purchases': 'budget', 'transfers': 'budget', 'slots': 'shifts', 'assignments': 'shifts',
 }
 
 
 def number(value, default=None):
-    if type(value) not in (float, int) or not isfinite(value) or value < 0 or value > 10**12:
+    if type(value) not in (float, int) or value < 0 or value > 10**12 or not isfinite(value):
         return default
     return value
 
@@ -50,7 +50,8 @@ class Inputs:
     def __init__(self, claims: list[dict], deadline: float):
         self.deadline = deadline
         self.facts = [item for item in claims if item['claim_type'] == 'fact' and item['status'] == 'accepted']
-        self.rules = [item for item in claims if item['claim_type'] == 'constraint' and item['status'] == 'accepted']
+        self.rules = [item if item['status'] == 'accepted' else item | {'operator': 'unresolved'}
+                      for item in claims if item['claim_type'] == 'constraint' and item['status'] in {'accepted', 'unresolved'}]
         self.index: dict[str, list[dict]] = {}
         for item in self.facts:
             self.index.setdefault(item['property'], []).append(item)

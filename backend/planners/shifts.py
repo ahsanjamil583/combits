@@ -63,7 +63,7 @@ def volunteers(inputs: Inputs, plan: Plan, day, camps: list[dict], engine, table
             slot = {'camp': name, 'date': inputs.label(start_day), 'start': hhmm(begin % 1440),
                     'end': hhmm(finish if finish <= 1440 else finish % 1440),
                     'end_date': inputs.label(type(day).fromordinal(day.toordinal() + 1)) if finish > 1440 else None,
-                    'needed': minimum, 'source_ids': camp_ids}
+                    'needed': minimum, 'hours': round((finish - begin) / 60, 8), 'source_ids': camp_ids}
             for rule in engine.rules:
                 if (rule['target'] == 'slots' and rule['property'] == 'staff' and rule['operator'] == 'min'
                     and rule['hardness'] == 'hard' and engine.applies(rule, slot)):

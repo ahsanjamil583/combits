@@ -35,5 +35,5 @@ class RunResult(BaseModel):
     outcome: Literal['processed', 'duplicate', 'no_change', 'updated', 'rejected', 'partially_accepted'] | None = None
     differences: dict = {}
     warnings: list[str] = []
-    error_code: Literal["invalid_input", "model_unconfigured", "model_error", "deadline", "cancelled"] | None = None
+    error_code: Literal["invalid_input", "model_unconfigured", "model_error", "deadline", "cancelled", "persistence"] | None = None
     error: str | None = None

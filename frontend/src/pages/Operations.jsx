@@ -3,22 +3,24 @@ import { DataTable, Empty, Metrics, Panel, Status, labelFor } from '../component
 
 const order = {
   camps: ['camp', 'capacity', 'families', 'population', 'available_capacity', 'groups', 'source_ids'],
+  camp_schedule: ['date', 'camp', 'capacity', 'families', 'population', 'available_capacity', 'groups', 'source_ids'],
   bedding: ['camp', 'date', 'required', 'stock', 'purchased', 'cost', 'unfunded', 'source_ids'],
   distributions: ['camp', 'date', 'required_kg', 'delivered_kg', 'unmet_kg', 'remaining_stock_kg', 'source_ids'],
   procurement: ['date', 'supplier', 'camp', 'price_per_kg', 'purchased_kg', 'cost', 'free_delivery', 'status', 'source_ids'],
   trips: ['date', 'camp', 'item', 'vehicle_id', 'vehicle_kind', 'route', 'route_verified', 'cargo_kg', 'capacity_kg', 'capabilities', 'cost', 'source_ids'],
   vehicles: ['vehicle', 'vehicle_kind', 'available', 'capacity_kg', 'capabilities', 'trips_per_vehicle_day', 'cost', 'routes', 'source_ids'],
   funds: ['fund', 'categories', 'commitment', 'released', 'spent', 'remaining', 'release_schedule', 'source_ids'],
-  purchases: ['date', 'fund', 'category', 'camp', 'item', 'quantity', 'cost', 'source_ids'],
+  purchases: ['date', 'fund', 'category', 'camp', 'item', 'funded_quantity', 'cost', 'source_ids'],
   slots: ['date', 'camp', 'start', 'end', 'needed', 'staff', 'shortage', 'source_ids'],
   assignments: ['date', 'camp', 'worker', 'role', 'start', 'end', 'hours', 'planning_id', 'source_ids'],
   appointments: ['date', 'camp', 'worker', 'available_from', 'available_until', 'start', 'end', 'hours', 'status', 'source_ids'],
 }
 
-const titles = { camps: 'Camp allocations', bedding: 'Bedding and supplies', distributions: 'Camp distribution',
+const titles = { camps: 'Latest camp allocations', camp_schedule: 'Daily camp occupancy', bedding: 'Bedding and supplies', distributions: 'Camp distribution',
   procurement: 'Supplier quotes and procurement', trips: 'Delivery schedule', vehicles: 'Available vehicles',
   fleet_requirements: 'Trip and vehicle requirements', appointments: 'Doctor availability and assignments',
-  medicines: 'Medicine requirements', medical_deliveries: 'Medicine deliveries', funds: 'Donor accounts',
+  route_restrictions: 'Route and access restrictions', medicines: 'Medicine requirements',
+  medical_restrictions: 'Medicine handling restrictions', medical_deliveries: 'Medicine deliveries', funds: 'Donor accounts',
   purchases: 'Dated expenses', transfers: 'Transfers', slots: 'Camp staffing by shift', assignments: 'Staff assignments' }
 
 export function Operations({ data }) {

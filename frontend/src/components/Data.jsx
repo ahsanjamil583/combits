@@ -12,7 +12,7 @@ export function valueText(value) {
 }
 
 const labels = {
-  required_kg: 'Required (kg)', delivered_kg: 'Delivered (kg)', unmet_kg: 'Unmet (kg)',
+  required_kg: 'Required (kg)', delivered_kg: 'Scheduled (kg)', unmet_kg: 'Unmet (kg)',
   cargo_kg: 'Cargo (kg)', capacity_kg: 'Capacity (kg)', source_ids: 'Sources',
   inputs: 'Input tokens', outputs: 'Output tokens', total: 'Total tokens',
   estimated_required_cost: 'Estimated cost', remaining_stock_kg: 'Stock remaining (kg)',

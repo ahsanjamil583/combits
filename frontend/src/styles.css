@@ -13,6 +13,7 @@ body {
 
 :root {
   --ink: #0F172A; --muted: #475569; --line: #E5E9F3; --inset: #F8F9FD;
+  --success: #059669; --warning: #D97706; --danger: #DC2626;
   --sidebar: 246px; --shadow: 0 4px 15px rgba(24, 49, 91, .045);
 }
 
@@ -56,8 +57,8 @@ button:disabled { cursor: default; opacity: .52; }
 .breadcrumbs strong { color: var(--ink); font-weight: 750; }
 .connection { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; font-weight: 700; white-space: nowrap; }
 .connection i { display: block; background: #94A3B8; width: 7px; height: 7px; border-radius: 50%; }
-.connection.online i { background: #059669; box-shadow: 0 0 0 3px #05966916; }
-.connection.offline i { background: #DC2626; box-shadow: 0 0 0 3px #DC262618; }
+.connection.online i { background: var(--success); box-shadow: 0 0 0 3px #05966916; }
+.connection.offline i { background: var(--danger); box-shadow: 0 0 0 3px #DC262618; }
 .primary, .secondary, .disabled-button, .icon-button { min-height: 36px; display: inline-flex; gap: 8px; align-items: center;
   justify-content: center; padding: 8px 13px; border-radius: 9px; border: 1px solid transparent; font-size: 13px;
   font-weight: 750; text-decoration: none; white-space: nowrap; }
@@ -114,6 +115,7 @@ button:disabled { cursor: default; opacity: .52; }
 .status-success { background: #DCF6EB; color: #047557; }
 .status-warning { background: #FFF0D3; color: #985412; }
 .status-danger { background: #FDE8E8; color: #B91C1C; }
+.status-warning svg { color: var(--warning); }
 .table-wrap { max-width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
 th { background: #EDF4FF; font-size: 11px; color: var(--muted); white-space: nowrap; font-weight: 800; }
@@ -179,7 +181,8 @@ tbody tr:hover { background: #F8FAFF; }
 }
 @media (max-width: 580px) {
   .panel-grid { grid-template-columns: minmax(0, 1fr); }
-  .breadcrumbs > span, .breadcrumbs > svg, .connection { display: none; }
+  .breadcrumbs > span, .breadcrumbs > svg { display: none; }
+  .connection-copy { @apply sr-only; }
   .topbar-left, .topbar-actions { gap: 7px; }
   .topbar { min-height: 57px; }
   .main-content { gap: 12px; padding-top: 18px; }
