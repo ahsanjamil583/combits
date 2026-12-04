@@ -10,6 +10,7 @@ export async function request(path, options) {
   if (!response.ok) {
     throw new Error(data?.error ?? (typeof data?.detail === 'string' ? data.detail : `Request failed (${response.status}).`))
   }
+  if (data === null && path !== 'plan' && !path.startsWith('plan/')) throw new Error('The backend returned an invalid or empty response.')
   return data
 }
 
@@ -24,5 +25,5 @@ export async function readHealth(signal) {
 export function uploadFile(file) {
   const body = new FormData()
   body.append('file', file)
-  return request('ingest', { method: 'POST', body })
+  return request('ingest', { method: 'POST', body, signal: AbortSignal.timeout(135000) })
 }

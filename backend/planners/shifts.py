@@ -1,4 +1,5 @@
 from collections import defaultdict
+from datetime import timedelta
 from math import ceil
 
 from backend.planners.inputs import Inputs, Plan, clock, hhmm, integer, number, strings
@@ -34,9 +35,7 @@ def volunteers(inputs: Inputs, plan: Plan, day, camps: list[dict], engine, table
         workers.append((label_id, True))
     roster = []
     for worker, synthetic in workers:
-        dates = strings(inputs.get('person_available_dates', worker, day))
-        if dates and day not in {inputs.date(value) for value in dates}:
-            continue
+        inputs.check()
         start = clock(inputs.get('person_available_from', worker, day))
         end = clock(inputs.get('person_available_until', worker, day))
         maximum = number(inputs.get('worker_max_hours', worker, day, inputs.get('worker_max_hours', '', day)))
@@ -62,8 +61,9 @@ def volunteers(inputs: Inputs, plan: Plan, day, camps: list[dict], engine, table
             start_day = day if begin < 1440 else type(day).fromordinal(day.toordinal() + 1)
             slot = {'camp': name, 'date': inputs.label(start_day), 'start': hhmm(begin % 1440),
                     'end': hhmm(finish if finish <= 1440 else finish % 1440),
-                    'end_date': inputs.label(type(day).fromordinal(day.toordinal() + 1)) if finish > 1440 else None,
+                    'end_date': inputs.label(day + timedelta(days=1)) if begin < 1440 < finish else None,
                     'needed': minimum, 'hours': round((finish - begin) / 60, 8), 'source_ids': camp_ids}
+            inputs.check()
             for rule in engine.rules:
                 if (rule['target'] == 'slots' and rule['property'] == 'staff' and rule['operator'] == 'min'
                     and rule['hardness'] == 'hard' and engine.applies(rule, slot)):
@@ -76,12 +76,43 @@ def volunteers(inputs: Inputs, plan: Plan, day, camps: list[dict], engine, table
                 and (worker['start'] is None or begin >= worker['start'])
                 and (worker['end'] is None or finish <= worker['end']))
 
+    # Absolute intervals also include assignments made by a previous overnight shift.
     work = defaultdict(list)
+    origin = day.toordinal() * 1440
     for row in plan.rows('assignments'):
-        if row['date'] == label and (existing_start := clock(row['start'])) is not None and (existing_end := clock(row['end'])) is not None:
-            work[name_key(row['worker'])].append((existing_start, existing_end + (1440 if row.get('end_date') else 0)))
-        elif row.get('end_date') == label and (existing_end := clock(row['end'])) is not None:
-            work[name_key(row['worker'])].append((0, existing_end))
+        assigned_day = inputs.date(row.get('date'))
+        existing_start, existing_end = clock(row.get('start')), clock(row.get('end'))
+        if assigned_day is None or existing_start is None or existing_end is None:
+            continue
+        end_day = inputs.date(row.get('end_date')) or assigned_day
+        first = assigned_day.toordinal() * 1440 + existing_start - origin
+        last = end_day.toordinal() * 1440 + existing_end - origin
+        if first < 2880 and last > 0:
+            work[name_key(row['worker'])].append((first, last))
+
+    def available_on(worker, begin, finish, taken):
+        name = worker['worker']
+        if any(begin < end and start < finish for start, end in taken):
+            return False
+        for offset in range(begin // 1440, (finish - 1) // 1440 + 1):
+            actual_day = day + timedelta(days=offset)
+            boundary = offset * 1440
+            start, end = max(begin, boundary) - boundary, min(finish, boundary + 1440) - boundary
+            dates = strings(inputs.get('person_available_dates', name, actual_day))
+            if dates and actual_day not in {inputs.date(value) for value in dates}:
+                return False
+            opens = clock(inputs.get('person_available_from', name, actual_day))
+            closes = clock(inputs.get('person_available_until', name, actual_day))
+            if opens is not None and start < opens or closes is not None and end > closes:
+                return False
+            permitted = number(inputs.get('worker_max_hours', name, actual_day, inputs.get('worker_max_hours', '', actual_day)))
+            used = sum(max(0, min(last, boundary + 1440) - max(first, boundary)) for first, last in taken)
+            if permitted is not None and used + end - start > permitted * 60 + 1e-8:
+                return False
+            if permitted is None and used:
+                return False
+        return True
+
     slots.sort(key=lambda slot: (slot[0], -slot[2], sum(eligible(worker, slot[0], slot[1], slot[3]['camp']) for worker in roster)))
     for begin, finish, _, slot in slots:
         inputs.check()
@@ -91,20 +122,16 @@ def volunteers(inputs: Inputs, plan: Plan, day, camps: list[dict], engine, table
             len(worker['camps']) or len(camps) + 1, worker['anonymous'], name_key(worker['worker']),
         ))
         for worker in candidates:
+            inputs.check()
             if count >= slot['needed']:
                 break
             name = worker['worker']
-            if not eligible(worker, begin, finish, slot['camp']):
+            if worker['camps'] and name_key(slot['camp']) not in worker['camps']:
                 continue
             taken = work[name_key(name)]
-            if any(begin < end and start < finish for start, end in taken):
+            if not available_on(worker, begin, finish, taken):
                 continue
             minutes = finish - begin
-            worked = sum(end - start for start, end in taken)
-            if worker['max'] is not None and worked + minutes > worker['max'] * 60:
-                continue
-            if worker['max'] is None and taken:
-                continue
             row = {key: slot[key] for key in ('camp', 'date', 'start', 'end', 'end_date')}
             row.update(worker=name, role='volunteer', planning_id=worker['anonymous'], hours=round(minutes / 60, 8),
                        source_ids=sorted(set(slot['source_ids'] + inputs.sources('person_available_from', 'person_available_until',

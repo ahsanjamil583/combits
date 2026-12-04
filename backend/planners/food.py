@@ -1,12 +1,14 @@
 from backend.planners.inputs import Inputs, Plan, number
 from backend.planners.transport import deliver
+from backend.planners.inventory import Inventory
 
 
 class Food:
     def __init__(self, inputs: Inputs, plan: Plan):
         self.inputs, self.plan = inputs, plan
         self.stock = 0
-        self.stock_sources = set()
+        self.inventory = Inventory()
+        self.supplier_used = {}
         self.total_demand = 0
         self.missing_demand = False
 
@@ -27,11 +29,7 @@ class Food:
         by_person = by_person if population is not None else None
         day_demand = max((family_count or 0) * (by_family or 0), (population or 0) * (by_person or 0))
         self.total_demand += day_demand
-        for row in inputs.rows('ration_stock', day=day):
-            quantity = number(row['value'])
-            if quantity is not None and row['id'] not in self.stock_sources:
-                self.stock_sources.add(row['id'])
-                self.stock += quantity
+        self.stock = self.inventory.refresh(inputs, 'ration_stock', day)
         quotes = []
         for name in inputs.entities('ration_price'):
             price = number(inputs.get('ration_price', name, day))
@@ -46,7 +44,6 @@ class Food:
                                          'source_ids': inputs.sources('ration_price', 'free_delivery', entity=supplier, day=day)}
                                         for supplier, price, free in quotes)
         required_at_camps = 0
-        supplier_used = {}
         for camp in camps:
             inputs.check()
             required = max(camp['families'] * (by_family or 0), camp['population'] * (by_person or 0))
@@ -60,20 +57,28 @@ class Food:
                 if landed >= required - 1e-8:
                     break
                 supplier_ids = inputs.sources('ration_price', 'free_delivery', 'available_quantity', 'delivers_to', entity=supplier, day=day)
-                supplier_limit = number(inputs.get('available_quantity', supplier, day))
+                limit_claim = inputs.selected('available_quantity', supplier, day)
+                supplier_limit = number(limit_claim['value']) if limit_claim else None
+                # An undated supply limit is for the operation, not replenished daily.
+                daily_limit = limit_claim and str(limit_claim.get('scope', {}).get('period', '')).casefold() in {'day', 'daily', 'per_day'}
+                limit_key = (supplier, limit_claim['id'], label if daily_limit else None) if limit_claim else None
+                allowance = None if supplier_limit is None else max(0, supplier_limit - self.supplier_used.get(limit_key, 0))
                 remaining = required - landed
                 if supplier_limit is not None:
-                    remaining = min(remaining, max(0, supplier_limit - supplier_used.get(supplier, 0)) + self.stock)
+                    remaining = min(remaining, allowance + self.stock)
                 if remaining <= 0:
                     continue
                 shipped = deliver(plan=plan, fleet=fleet, ledger=ledger, engine=engine, tables=tables, day=day,
                                   camp=camp['camp'], item='ration', category='food', required=remaining, ready_stock=self.stock,
                                   price=unit_price, unit_kg=1, capabilities=[], source_ids=sorted(set(camp_ids + supplier_ids)),
-                                  supplier=supplier if free and supplier and self.stock == 0 else None,
-                                  destination_table='distributions', destination_record=row | {'delivered_before': landed})
+                                  supplier=supplier if free and supplier else None,
+                                  destination_table='distributions', destination_record=row | {'delivered_before': landed},
+                                  purchase_limit=allowance)
                 landed += shipped['delivered']
-                self.stock = shipped['stock']
-                supplier_used[supplier] = supplier_used.get(supplier, 0) + shipped['bought']
+                self.inventory.consume_to(shipped['stock'])
+                self.stock = self.inventory.total
+                if limit_key is not None:
+                    self.supplier_used[limit_key] = self.supplier_used.get(limit_key, 0) + shipped['bought']
                 if shipped['bought']:
                     plan.rows('procurement').append({'date': label, 'supplier': supplier or None, 'camp': camp['camp'],
                                                       'price_per_kg': unit_price, 'purchased_kg': shipped['bought'],

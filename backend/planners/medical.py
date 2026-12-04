@@ -3,18 +3,19 @@ from math import ceil
 
 from backend.planners.inputs import Inputs, Plan, clock, hhmm, integer, number, strings
 from backend.planners.transport import deliver, equipment
-from backend.services.resolution import name_key
+from backend.planners.inventory import Inventory
+from backend.services.resolution import AUTHORITY, name_key, source_order
 
 
 class Medicines:
     def __init__(self, inputs: Inputs, plan: Plan):
         self.inputs, self.plan = inputs, plan
-        self.names = inputs.entities('medicine_price', 'units_per_person', 'units_per_family', 'medicine_quantity', 'medicine_capabilities')
+        self.names = inputs.entities('medicine_price', 'units_per_person', 'units_per_family', 'medicine_quantity', 'medicine_capabilities', 'medicine_stock')
         self.landed = defaultdict(float)
         self.stock = defaultdict(float)
         self.cost = defaultdict(float)
         self.specs = {}
-        self.stock_sources = set()
+        self.inventory = defaultdict(Inventory)
 
     def day(self, day, camps: list[dict], fleet, ledger, engine, tables):
         for name in self.names:
@@ -27,8 +28,13 @@ class Medicines:
         family_rate = number(inputs.get('units_per_family', name, day))
         demand_rows = inputs.rows('medicine_quantity', name, day)
         explicit = [row for row in demand_rows if not row['scope']]
-        quantity = integer(inputs.get('medicine_quantity', name, day)) if explicit else None
-        scoped_demand = {name_key(str(row['scope']['camp'])): integer(row['value'], 0) for row in demand_rows if row['scope'].get('camp')}
+        def rank(row):
+            return (inputs.date(row.get('effective')) or day.min, AUTHORITY[row['authority']], source_order(row))
+        quantity = integer(max(explicit, key=rank)['value']) if explicit else None
+        scoped_demand = {}
+        for row in sorted(demand_rows, key=rank):
+            if row['scope'].get('camp'):
+                scoped_demand[name_key(str(row['scope']['camp']))] = integer(row['value'], 0)
         if quantity is None and scoped_demand:
             quantity = sum(scoped_demand.values())
         price = number(inputs.get('medicine_price', name, day))
@@ -48,11 +54,7 @@ class Medicines:
             quantity = ceil(max((shelter.get('population') or 0) * (rate or 0), (shelter.get('families') or 0) * (family_rate or 0)))
         if unit_weight is None and total_weight is not None and quantity:
             unit_weight = total_weight / quantity
-        for stock in inputs.rows('medicine_stock', name, day):
-            count = integer(stock['value'])
-            if count is not None and stock['id'] not in self.stock_sources:
-                self.stock_sources.add(stock['id'])
-                self.stock[name] += count
+        self.stock[name] = self.inventory[name].refresh(inputs, 'medicine_stock', day, name, whole_units=True)
         self.specs[name] = {'item': name, 'required': quantity, 'unit_price': price, 'unit_weight_kg': unit_weight,
                             'estimated_required_cost': None if quantity is None or price is None else round(quantity * price, 2),
                             'required_capabilities': capabilities, 'source_ids': ids}
@@ -77,7 +79,8 @@ class Medicines:
                                  price=price, unit_kg=unit_weight, capabilities=capabilities, source_ids=row['source_ids'],
                                  whole_units=True, destination_table='medical_deliveries', destination_record=row)
                 self.landed[key] += landed['delivered']
-                self.stock[name] = landed['stock']
+                self.inventory[name].consume_to(landed['stock'])
+                self.stock[name] = self.inventory[name].total
                 self.cost[name] += landed['procurement_cost']
                 plan.rows('medical_deliveries').append(row | {'delivered': landed['delivered'], 'unmet': landed['unmet']})
 
@@ -103,7 +106,7 @@ class Medicines:
 
 
 def doctors(inputs: Inputs, plan: Plan, day, camps: list[dict], engine, tables: dict):
-    occupied = {row['worker'] for row in plan.rows('assignments') if row['date'] == inputs.label(day)}
+    occupied = {name_key(row['worker']) for row in plan.rows('assignments') if row['date'] == inputs.label(day) or row.get('end_date') == inputs.label(day)}
     scheduled = set()
     clinicians = inputs.entities('doctor_available_from', 'doctor_available_until', 'doctor_available_dates', 'doctor_camps')
     assignments = plan.rows('assignments')
@@ -111,7 +114,7 @@ def doctors(inputs: Inputs, plan: Plan, day, camps: list[dict], engine, tables: 
         inputs.check()
         dates = strings(inputs.get('doctor_available_dates', doctor, day))
         allowed = strings(inputs.get('doctor_camps', doctor, day))
-        if doctor in occupied or dates and day not in {inputs.date(value) for value in dates}:
+        if name_key(doctor) in occupied or dates and day not in {inputs.date(value) for value in dates}:
             continue
         start = clock(inputs.get('doctor_available_from', doctor, day))
         end = clock(inputs.get('doctor_available_until', doctor, day))
@@ -123,7 +126,7 @@ def doctors(inputs: Inputs, plan: Plan, day, camps: list[dict], engine, tables: 
         candidates = []
         for camp in camps:
             name = camp['camp']
-            if name in scheduled or (allowed and name_key(name) not in {name_key(value) for value in allowed}):
+            if not camp['population'] or name in scheduled or (allowed and name_key(name) not in {name_key(value) for value in allowed}):
                 continue
             open_at = clock(inputs.get('camp_open', name, day, inputs.get('camp_open', '', day)))
             close_at = clock(inputs.get('camp_close', name, day, inputs.get('camp_close', '', day)))

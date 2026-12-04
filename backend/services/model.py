@@ -99,7 +99,7 @@ class ModelService:
 
         for attempt in range(self.settings.model_retries + 1):
             if monotonic() >= deadline:
-                raise ModelError("Execution deadline reached before the model request.")
+                raise TimeoutError("Execution deadline reached before the model request.")
             number = self.store.reserve_call(run_id, area, payload, call_limit)
             if number is None:
                 raise ModelError("Model-call budget exhausted.")
@@ -153,6 +153,9 @@ class ModelService:
             except (TimeoutError, httpx.TimeoutException):
                 record.update(status="timeout", error="Model request timed out.")
                 wait = retry_delay(None, attempt)
+            except asyncio.CancelledError:
+                record.update(status="interrupted", error="Execution cancelled while awaiting the provider; usage may be unavailable.")
+                raise
             except httpx.RequestError:
                 record.update(status="network_error", error="Unable to connect to the model provider.")
                 wait = retry_delay(None, attempt)

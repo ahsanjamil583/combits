@@ -3,7 +3,7 @@ import re
 from collections import defaultdict
 from datetime import date, timedelta
 
-from backend.schemas.reading import Extraction, fingerprint, message_spans
+from backend.schemas.reading import Extraction, fingerprint, locate_quote, message_spans
 from backend.services.normalization import normalize_constraints, normalize_date, normalize_facts
 
 AUTHORITY = {'unknown': 0, 'reporter': 1, 'operator': 2, 'authority': 3, 'owner': 4}
@@ -64,8 +64,15 @@ def collect_sources(extraction: Extraction, raw: str, run_id: int, previous: lis
         for key in ('facts', 'constraints', 'proposals'):
             for item, parsed in zip(record[key], getattr(message, key)):
                 item['grounded'] = parsed._grounded
+        # An invented sender must not grant authority to a new claim. Preserve
+        # the model's label separately for audit rather than silently trusting it.
+        if message.sender and locate_quote(message.sender, body) is None:
+            record.update(unverified_sender=message.sender, sender=None, authority='unknown')
+        sent = normalize_date(message.date, body)
         sources.append(record | {'id': f'{run_id}.{index}', 'raw': body, 'fingerprint': fingerprint(body),
-                                 'inferred_date': last if message.date is None else None, 'date': normalize_date(message.date, body)})
+                                 'inferred_date': last if message.date is None else None, 'date': sent})
+        if parse_date(sent) and (last is None or temporal_key(sent) > temporal_key(last)):
+            last = sent
     return sources
 
 
@@ -132,7 +139,12 @@ def identity(row: dict) -> tuple:
 def apply_precedence(group: list[dict], rules: list[dict]) -> tuple[dict, str]:
     latest = max(group, key=source_order)
     for rule in sorted(rules, key=source_order, reverse=True):
-        if rule['property'] != latest['property'] or (rule['entity'] and name_key(rule['entity']) != name_key(latest['entity'])):
+        if (rule['area'] != latest['area'] or rule['property'] != latest['property']
+                or rule['target'] not in {'', 'facts'}
+                or rule['scope'] and rule['scope'] != latest['scope']
+                or rule['when'] or rule['match']
+                or rule['effective'] or rule['expires']
+                or (rule['entity'] and name_key(rule['entity']) != name_key(latest['entity']))):
             continue
         operator = rule['operator']
         if operator in {'prefer_max', 'prefer_min'} and all(type(row['value']) in (int, float) for row in group):
@@ -170,15 +182,18 @@ def resolve(sources: list[dict]) -> list[dict]:
         key = (*identity(row), row['target'], json.dumps(row['match'], sort_keys=True),
                json.dumps(row['when'], sort_keys=True), row['operator'], tuple(row['group_by']))
         rule_groups[key].append(row)
+    def rule_order(row):
+        return (*source_order(row), int(row['id'].rsplit('.', 1)[-1]))
+
     for group in rule_groups.values():
-        for candidate in sorted(group, key=source_order):
+        for candidate in sorted(group, key=rule_order):
             for older in group:
-                if source_order(candidate) <= source_order(older):
+                if rule_order(candidate) <= rule_order(older):
                     continue
                 if candidate['value'] == older['value'] and candidate['effective'] == older['effective'] and candidate['expires'] == older['expires'] and candidate['hardness'] == older['hardness']:
                     older.update(status='duplicate', reason=f'Same rule in {candidate["id"]}.')
                 elif (candidate['supersedes'] and candidate['effective'] == older['effective'] and
-                      ((candidate['sender'] and candidate['sender'] == older['sender']) or AUTHORITY[candidate['authority']] == AUTHORITY['owner'])):
+                      candidate['sender'] and older['sender'] and name_key(candidate['sender']) == name_key(older['sender'])):
                     older.update(status='stale', reason=f'Binding rule explicitly superseded by {candidate["id"]}.')
 
     active_rules = [row for row in rules if row['status'] == 'accepted' and row['operator'] in PRECEDENCE]
@@ -190,10 +205,14 @@ def resolve(sources: list[dict]) -> list[dict]:
             row.update(status='unresolved', reason='The extracted source quotation could not be verified.')
         elif row['kind'] == 'unknown' or row['value'] is None:
             row.update(status='unresolved', reason='Source does not establish a usable value.')
+        elif row['property'] in DIRECT_NUMERIC_PROPERTIES and numeric_contradiction(row):
+            row.update(status='unresolved', reason='The extracted numeric value does not match the explicit source measurement.')
         elif row['property'] == 'population' and not population_grounded(row):
             row.update(status='unresolved', reason='The population estimate is not explicitly stated. Calculate it from supported family figures instead.')
-        elif row['effective'] and parse_date(row['effective']) is None:
-            row.update(status='unresolved', reason='Effective date cannot be resolved from the source date.')
+        elif any(row[key] and parse_date(row[key]) is None for key in ('effective', 'expires')):
+            row.update(status='unresolved', reason='Effective or expiry date cannot be resolved from the source date.')
+        elif row['effective'] and row['expires'] and parse_date(row['expires']) < parse_date(row['effective']):
+            row.update(status='unresolved', reason='Expiry date precedes the effective date.')
         else:
             groups[(*identity(row), row['effective'], row['expires'])].append(row)
     for group in groups.values():
@@ -215,7 +234,9 @@ def resolve(sources: list[dict]) -> list[dict]:
             if row is winner:
                 continue
             equal = row['value'] == winner['value']
-            status = 'duplicate' if equal else 'stale' if winner['supersedes'] or source_order(row) < source_order(winner) else 'conflicting'
+            status = ('duplicate' if equal else 'stale' if winner['supersedes'] or
+                      not re.fullmatch(r'\d+\.\d+\.constraint\.\d+', rule) and source_order(row) < source_order(winner)
+                      else 'conflicting')
             row.update(status=status, reason=f'{winner["id"]} governs this value under {rule}.')
     return claims
 
@@ -231,3 +252,31 @@ def population_grounded(row: dict) -> bool:
     numerals = {'one': 1, 'ek': 1, 'two': 2, 'do': 2, 'three': 3, 'teen': 3, 'four': 4, 'char': 4,
                 'five': 5, 'paanch': 5, 'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10}
     return any(numerals.get(word) == value for word in re.findall(r'\b[a-z]+\b', text.casefold()))
+
+
+# Only apply the extra numerical guard to simple, directly reported quantities.
+# Conversions and composite expressions require their own semantic interpretation.
+DIRECT_NUMERIC_PROPERTIES = {'family_count', 'people_per_family', 'camp_capacity', 'vehicle_count',
+                             'volunteer_count', 'operation_days', 'ration_price', 'fund_commitment',
+                             'fund_release', 'vehicle_capacity_kg', 'vehicle_trip_cost', 'medicine_price',
+                             'bedding_price', 'worker_max_hours', 'shift_hours', 'shift_staff_min',
+                             'ration_kg_per_family_day', 'ration_kg_per_person_day'}
+
+
+def numeric_contradiction(row: dict) -> bool:
+    value = row['value']
+    if type(value) not in (int, float):
+        return True
+    if value < 0:
+        return True
+    text = re.sub(r'(?<=\d),(?=\d{3}\b)', '', row['evidence']).casefold()
+    # Leave scaled, converted, approximate composite and word-based values to
+    # the planner/schema. A simple digit check cannot establish their meaning.
+    if re.search(r'\b(?:lakh|lac|crore|thousand|million|billion|hundred|dozen|tonne?s?|grams?|pounds?|lbs?|minutes?|mins?)\b|\d\s*(?:k|m|g|t)\b|[+*/]', text):
+        return False
+    nums = [float(token) for token in re.findall(r'(?<![\w.])\d+(?:\.\d+)?(?![\w.])', text)]
+    if not nums:
+        return False
+    from backend.services.normalization import CARDINALS
+    nums.extend(CARDINALS[word] for word in re.findall(r'\b[a-z]+\b', text) if word in CARDINALS and word not in {'a', 'an'})
+    return value not in nums

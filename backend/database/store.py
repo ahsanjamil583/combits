@@ -15,9 +15,13 @@ class RunBusyError(Exception):
 class Store:
     def __init__(self, path: Path):
         self.path = path
+        self._snapshot_db: sqlite3.Connection | None = None
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
+        if self._snapshot_db is not None:
+            yield self._snapshot_db
+            return
         db = sqlite3.connect(self.path, timeout=1)
         db.row_factory = sqlite3.Row
         try:
@@ -26,6 +30,40 @@ class Store:
                 yield db
         finally:
             db.close()
+
+    @contextmanager
+    def snapshot(self):
+        """Give a report/API read one consistent database view, even during ingestion."""
+        if self._snapshot_db is not None:
+            yield self
+            return
+        with self.connect() as db:
+            db.execute('BEGIN')
+            view = Store(self.path)
+            view._snapshot_db = db
+            yield view
+
+    def recover_interrupted(self) -> None:
+        """Called only with the cross-process ingestion lock held."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            abandoned = db.execute("SELECT id, message_id FROM execution_runs WHERE status = 'running'").fetchall()
+            for run in abandoned:
+                reason = 'Previous execution interrupted before commit; no candidate state was published.'
+                db.execute("UPDATE model_calls SET status = 'interrupted', error = ? WHERE run_id = ? AND status = 'pending'",
+                           ('Execution interrupted; provider response and usage unavailable.', run['id']))
+                db.execute("UPDATE execution_runs SET status = 'failed', error = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?",
+                           (reason, run['id']))
+                db.execute('INSERT INTO decision_logs(run_id, message_id, event, payload) VALUES (?, ?, ?, ?)',
+                           (run['id'], run['message_id'], 'input_inspection', json.dumps({
+                               'status': 'failed', 'error_code': 'cancelled', 'error': reason,
+                               'outcome': 'failed', 'affected_areas': [], 'recalculated_areas': [],
+                           })))
+
+    def plan_version(self, version: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute('SELECT id, payload FROM plan_versions WHERE id = ?', (version,)).fetchone()
+        return {**json.loads(row['payload']), 'version': row['id']} if row else None
 
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -169,6 +207,7 @@ class Store:
                    plan: dict | None = None, events: list[dict] | None = None,
                    deadline: float = float('inf')) -> None:
         run_id, message_id = result['run_id'], result['message_id']
+        commit_started = monotonic()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             for source in sources:
@@ -196,9 +235,10 @@ class Store:
             if plan is not None:
                 result['plan_version'] = db.execute('INSERT INTO plan_versions(run_id, payload) VALUES (?, ?)',
                                                      (run_id, json.dumps(plan, ensure_ascii=False))).lastrowid
+            result['current_plan_version'] = result.get('plan_version') or result.get('previous_plan_version')
             db.execute('''UPDATE execution_runs SET status = ?, duration_seconds = ?, error = ?,
                        finished_at = CURRENT_TIMESTAMP WHERE id = ?''',
-                       (result['status'], duration, result['error'], run_id))
+                       (result['status'], duration + monotonic() - commit_started, result['error'], run_id))
             db.executemany('INSERT INTO decision_logs(run_id, message_id, event, payload) VALUES (?, ?, ?, ?)',
                            [(run_id, message_id, entry['event'], json.dumps(entry['payload'], ensure_ascii=False))
                             for entry in [{'event': 'ingestion', 'payload': result}, *(events or [])]])

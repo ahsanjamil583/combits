@@ -43,7 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(503, "Unable to read the upload or access the database.") from exc
         finally:
             await file.close()
-        statuses = {None: 200, "invalid_input": 422, "model_unconfigured": 503, "deadline": 504, 'persistence': 503}
+        statuses = {None: 200, "invalid_input": 422, "model_unconfigured": 503, "deadline": 504, 'persistence': 503, 'processing_error': 500}
         return JSONResponse(result.model_dump(mode="json"), status_code=statuses.get(result.error_code, 502))
 
     def session() -> Store:
@@ -54,12 +54,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get('/api/dashboard')
     def dashboard():
         store = session()
-        plan = store.latest_plan()
-        recent = messages(store)[-6:][::-1]
-        execution = trace(store)
-        return {'plan': plan, 'recent_messages': [{key: item.get(key) for key in (
-            'id', 'sender', 'date', 'filename', 'status', 'reason')} for item in recent],
-                'usage': execution['cumulative_usage'], 'latest_run': execution['runs'][-1] if execution['runs'] else None}
+        with store.snapshot() as view:
+            plan = view.latest_plan()
+            recent = messages(view)[-6:][::-1]
+            execution = trace(view)
+            return {'plan': plan, 'recent_messages': [{key: item.get(key) for key in (
+                'id', 'sender', 'date', 'filename', 'status', 'reason')} for item in recent],
+                    'usage': execution['cumulative_usage'], 'latest_run': execution['runs'][-1] if execution['runs'] else None}
 
     @app.get('/api/plan')
     def current_plan():
@@ -95,9 +96,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get('/api/validation')
     def validation():
         store = session()
-        plan = store.latest_plan()
-        return {'status': plan['status'] if plan else None, 'checks': plan['validation'] if plan else [],
-                'constraints': store.claims('constraint'), 'proposals': store.claims('proposal')}
+        with store.snapshot() as view:
+            plan = view.latest_plan()
+            return {'status': plan['status'] if plan else None, 'checks': plan['validation'] if plan else [],
+                    'constraints': view.claims('constraint'), 'proposals': view.claims('proposal')}
+
+    @app.get('/api/plan-versions/{version}')
+    def historical_plan(version: int):
+        plan = session().plan_version(version)
+        if plan is None:
+            raise HTTPException(404, 'Plan version not found.')
+        return plan
 
     @app.get('/api/exports/{report}')
     def export(report: Literal['plan', 'trace'], format: Literal['json', 'txt'] = 'json'):

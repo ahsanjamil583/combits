@@ -24,7 +24,10 @@ class Pool:
         return sum(amount for release, amount in self.releases if release is None or release <= day)
 
     def balance(self, day: date) -> int:
-        return self.released(day) - sum(amount for _, amount in self.outflows)
+        released = self.released(day)
+        if self.commitment is not None:
+            released = min(released, self.commitment)
+        return released - sum(amount for _, amount in self.outflows)
 
 
 class Ledger:
@@ -74,7 +77,7 @@ class Ledger:
     def matching(self, category: str, day: date) -> list[Pool]:
         permitted = []
         for pool in self.pools:
-            categories = strings(self.inputs.get('permitted_categories', pool.name, day)) or pool.categories
+            categories = strings(self.inputs.get('permitted_categories', pool.name, day))
             if category in categories or 'all' in categories:
                 permitted.append((pool, categories))
         return [pool for pool, _ in sorted(permitted, key=lambda item: ('all' in item[1], len(item[1]), item[0].name.casefold()))]
@@ -86,19 +89,22 @@ class Ledger:
             cost = cents(expense['cost'], expense=True)
             total_cost = cost
             if cost == 0:
-                row = expense | {'fund': None, 'date': self.inputs.label(day), 'amount': 0}
+                row = expense | {'fund': None, 'date': self.inputs.label(day), 'amount': 0, 'funded_quantity': expense['quantity'], 'rule': 'Zero-cost operation; no donor cash charged.'}
                 if self.engine.candidate('purchases', row, tables):
                     return None
                 entries.append((None, 0, row))
                 continue
             for pool in self.matching(expense['category'], day):
-                amount = min(cost, max(0, pool.balance(day) - reserved[pool.name]))
+                commitment = number(self.inputs.get('fund_commitment', pool.name, day))
+                ceiling = pool.released(day) if commitment is None else min(pool.released(day), cents(commitment))
+                available = ceiling - sum(posted for _, posted in pool.outflows)
+                amount = min(cost, max(0, available - reserved[pool.name]))
                 if not amount:
                     continue
                 row = expense | {'fund': pool.name, 'date': self.inputs.label(day), 'cost': amount / 100,
                                  'funded_quantity': round(expense['quantity'] * amount / total_cost, 8),
-                                 'source_ids': sorted(set(expense.get('source_ids', []) + pool.sources)),
-                                 'fund_categories': strings(self.inputs.get('permitted_categories', pool.name, day)) or pool.categories,
+                                 'source_ids': sorted(set(expense.get('source_ids', []) + pool.sources + self.inputs.sources('fund_commitment', 'permitted_categories', entity=pool.name, day=day))),
+                                 'fund_categories': strings(self.inputs.get('permitted_categories', pool.name, day)),
                                  'rule': 'Use only eligible cash released by the purchase date.'}
                 issued = [posted for _, _, posted in entries]
                 if self.engine.candidate('purchases', row, tables | {'purchases': [*tables['purchases'], *issued]}):
@@ -123,14 +129,16 @@ class Ledger:
         for pool in self.pools:
             released = pool.released(end)
             spent = sum(amount for _, amount in pool.outflows)
+            commitment = number(self.inputs.get('fund_commitment', pool.name, end))
             self.plan.rows('funds').append({
-                'fund': pool.name, 'categories': pool.categories,
-                'commitment': pool.commitment / 100 if pool.commitment is not None else None,
+                'fund': pool.name, 'categories': strings(self.inputs.get('permitted_categories', pool.name, end)),
+                'commitment': commitment,
                 'released': released / 100, 'spent': spent / 100, 'remaining': (released - spent) / 100,
                 'release_schedule': [{'date': self.inputs.label(day) if day else None, 'amount': amount / 100}
                                      for day, amount in pool.releases],
                 'source_ids': pool.sources,
             })
-        self.plan.summary('budget', funds=len(self.pools), released=sum(row['released'] for row in self.plan.rows('funds')),
+        self.plan.summary('budget', funds=len(self.pools),
+                          committed=sum(row['commitment'] or 0 for row in self.plan.rows('funds')), released=sum(row['released'] for row in self.plan.rows('funds')),
                           spent=sum(row['spent'] for row in self.plan.rows('funds')),
                           remaining=sum(row['remaining'] for row in self.plan.rows('funds')))

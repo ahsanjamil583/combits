@@ -1,76 +1,26 @@
-import { Banknote, Boxes, CalendarDays, ChartNoAxesCombined, CircleGauge, Layers3, ShieldCheck, Tent, UsersRound } from 'lucide-react'
+import { Banknote, Boxes, CalendarDays, ChartNoAxesCombined, ShieldCheck, Tent, UsersRound, ArrowUpRight, ArrowRight, CloudUpload, Activity, AlertTriangle } from 'lucide-react'
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { DataTable, Empty, Metrics, Panel, Status, valueText } from '../components/Data.jsx'
+import { Empty, Metrics, Panel, Progress, Status, money, valueText } from '../components/Data.jsx'
+import { pages } from '../navigation.js'
 
-function CompareChart({ records, label, keys, labels }) {
-  return <div className="chart" role="img" aria-label={label}>
-    <ResponsiveContainer width="100%" height="100%">
-      <BarChart data={records} margin={{ left: -10, right: 10, bottom: 4, top: 10 }}>
-        <CartesianGrid vertical={false} stroke="#E5E9F3" strokeDasharray="4 4" />
-        <XAxis dataKey="name" tick={{ fontSize: 12, fill: '#475569' }} tickLine={false} axisLine={false} />
-        <YAxis tick={{ fontSize: 12, fill: '#475569' }} tickLine={false} axisLine={false} width={72} tickFormatter={value => new Intl.NumberFormat(undefined, { notation: 'compact' }).format(value)} />
-        <Tooltip cursor={{ fill: '#F1F5FF' }} formatter={valueText} />
-        <Bar dataKey={keys[0]} name={labels[0]} fill="#C7D8F8" radius={[5, 5, 0, 0]} maxBarSize={34} />
-        <Bar dataKey={keys[1]} name={labels[1]} fill="#2563EB" radius={[5, 5, 0, 0]} maxBarSize={34} />
-      </BarChart>
-    </ResponsiveContainer>
-    <div className="chart-key"><span><i />{labels[0]}</span><span><i />{labels[1]}</span></div>
-  </div>
+const areas = ['shelter','food','transport','medical','budget','shifts']
+function FundingChart({ funds }) {
+  const records = funds.map((fund, index) => ({ ...fund, label: `Pool ${index + 1}` }))
+  return <><div className="chart" role="img" aria-label="Released and spent funding by donor pool"><ResponsiveContainer width="100%" height="100%"><BarChart data={records} margin={{ left: 0, right: 8, bottom: 4, top: 12 }}>
+    <CartesianGrid vertical={false} stroke="#E5E9F3" strokeDasharray="4 4"/><XAxis dataKey="label" tick={{fontSize:11,fill:'#475569'}} tickLine={false} axisLine={false}/><YAxis tick={{fontSize:11,fill:'#475569'}} tickLine={false} axisLine={false} width={52} tickFormatter={v=>new Intl.NumberFormat('en-PK',{notation:'compact'}).format(v)}/><Tooltip labelFormatter={(_, entries)=>entries?.[0]?.payload?.fund || ''} formatter={money} cursor={{fill:'#F8FAFF'}}/><Bar dataKey="released" name="Released" fill="#C7D8F8" radius={[5,5,0,0]} maxBarSize={25}/><Bar dataKey="spent" name="Spent" fill="#2563EB" radius={[5,5,0,0]} maxBarSize={25}/></BarChart></ResponsiveContainer></div><div className="chart-key"><span><i/>Released</span><span><i/>Spent</span></div></>
 }
-
 export function Overview({ data, onUpload }) {
-  const plan = data?.plan
-  const dates = plan?.operation_dates || []
-  const shelter = plan?.areas?.shelter?.summary
-  const food = plan?.areas?.food?.summary
-  const budget = plan?.areas?.budget?.summary
-  const shifts = plan?.areas?.shifts?.summary
-  const usage = data?.usage
-  const camps = plan?.areas?.shelter?.tables?.camps || []
-  const funds = plan?.areas?.budget?.tables?.funds || []
-  const checks = plan?.validation || []
-  const held = checks.filter(check => check.status === 'violation' || check.status === 'unresolved').length
-
+  const plan = data?.plan, dates = plan?.operation_dates || [], shelter = plan?.areas?.shelter?.summary, food = plan?.areas?.food?.summary, budget = plan?.areas?.budget?.summary, shifts = plan?.areas?.shifts?.summary, usage = data?.usage
+  const camps = plan?.areas?.shelter?.tables?.camps || [], funds = plan?.areas?.budget?.tables?.funds || [], checks = plan?.validation || []
+  const held = checks.filter(check => ['violation','unresolved'].includes(check.status)).length
+  const latest = data?.latest_run
   return <>
-    <section className="banner">
-      <div className="banner-content">
-        <div className="banner-context"><CalendarDays size={17} aria-hidden="true" />
-          {dates.length ? `${dates[0]} – ${dates.at(-1)}` : 'Flood relief operations'}</div>
-        <h2>Relief operation overview</h2>
-        <p>{plan ? `Plan version ${plan.version} · ${dates.length || 'No confirmed'} operation ${dates.length === 1 ? 'day' : 'days'}`
-          : 'Upload a district message pack to build your relief plan.'}</p>
-        {plan ? <Status value={plan.status} /> : <button className="primary" type="button" onClick={onUpload}>Upload message pack</button>}
-      </div>
-    </section>
-    <Metrics values={[
-      { label: 'Displaced families', value: shelter?.families, sub: shelter?.population != null ? `${valueText(shelter.population)} people` : undefined, icon: UsersRound },
-      { label: 'Shelter capacity', value: shelter?.capacity, sub: shelter ? `${valueText(shelter.camps)} camps` : undefined, icon: Tent, color: 'indigo' },
-      { label: 'Rations required (kg)', value: food?.required_kg, sub: food ? `${valueText(food.delivered_kg)} kg scheduled` : undefined, icon: Boxes, color: 'amber' },
-      { label: 'Released funding', value: budget?.released, sub: budget ? `${valueText(budget.spent)} spent` : undefined, icon: Banknote, color: 'green' },
-      { label: 'Staff assigned', value: shifts ? shifts.volunteers + shifts.doctors : null, sub: shifts ? `${shifts.covered_shifts} of ${shifts.total_shifts} shifts covered` : undefined, icon: Layers3, color: 'indigo' },
-    ]} />
-    <div className="panel-grid">
-      <Panel title="Camp occupancy" className="chart-panel">
-        {camps.length ? <CompareChart label="Camp occupancy and capacity" records={camps.map(camp => ({ ...camp, name: camp.camp }))}
-          keys={['capacity', 'population']} labels={['Capacity', 'Assigned people']} /> : <Empty title="Awaiting camp data" />}
-      </Panel>
-      <Panel title="Funding by pool" className="chart-panel">
-        {funds.length ? <CompareChart label="Released and spent funding by account" records={funds.map(fund => ({ ...fund, name: fund.fund }))}
-          keys={['released', 'spent']} labels={['Released', 'Spent']} /> : <Empty title="Awaiting funding data" />}
-      </Panel>
-    </div>
-    <div className="panel-grid overview-lower">
-      <Panel title="Recent messages" action={<a className="text-link" href="#messages">Open message center</a>}>
-        <DataTable rows={data?.recent_messages} columns={['sender', 'date', 'status', 'reason']} empty="No messages received" />
-      </Panel>
-      <Panel title="Validation and model usage" action={<a className="text-link" href="#trace">View trace</a>}>
-        <dl className="summary-list">
-          <div><dt><ShieldCheck size={17} />Plan status</dt><dd><Status value={plan?.status} /></dd></div>
-          <div><dt><CircleGauge size={17} />Checks requiring review</dt><dd>{plan ? held : '—'}</dd></div>
-          <div><dt><ChartNoAxesCombined size={17} />Model attempts</dt><dd>{valueText(usage?.calls)}</dd></div>
-          <div><dt><Boxes size={17} />Reported tokens</dt><dd>{valueText(usage?.reported_tokens?.total_tokens)}</dd></div>
-        </dl>
-      </Panel>
-    </div>
+    <section className="banner"><div className="banner-content"><div className="banner-context"><Activity size={15}/> HUMANITARIAN OPERATIONS</div><h2>Every resource.<br/>Every family.</h2><p>Coordinate a safer, evidence-led relief response.</p><div className="hero-actions"><button className="primary" type="button" onClick={onUpload}><CloudUpload size={17}/>{plan ? 'Process new message' : 'Upload message pack'}</button>{plan && <a href="#exports" className="hero-secondary">Export plan <ArrowRight size={15}/></a>}</div></div><div className="hero-info"><span><CalendarDays size={16}/> OPERATION WINDOW</span><strong>{dates.length ? `${dates[0]} – ${dates.at(-1)}` : 'Awaiting input'}</strong><small>{plan ? `Version ${plan.version} · ${dates.length} operation days` : 'Start with a district text file'}</small><Status value={plan?.status}/></div></section>
+    <div className="section-title"><div><h2>Response at a glance</h2><p>Calculated from the latest committed plan</p></div>{plan && <span className="version-pill">Plan v{plan.version}</span>}</div>
+    <Metrics values={[{label:'Displaced families',value:shelter?.families,sub:shelter?.population!=null?`${valueText(shelter.population)} estimated people`:undefined,icon:UsersRound},{label:'Shelter capacity',value:shelter?.capacity,sub:shelter?`${valueText(shelter.camps)} camps`:undefined,icon:Tent,color:'indigo'},{label:'Rations required',value:food?.required_kg==null?null:`${valueText(food.required_kg)} kg`,sub:food?`${valueText(food.delivered_kg)} kg scheduled`:undefined,icon:Boxes,color:'amber'},{label:'Committed funding',value:money(budget?.committed),sub:budget?`${money(budget.released)} released`:undefined,icon:Banknote,color:'green'},{label:'Volunteer coverage',value:shifts?`${valueText(shifts.covered_shifts)} / ${valueText(shifts.total_shifts)}`:null,sub:shifts?`${valueText(shifts.volunteers)} volunteers`:undefined,icon:UsersRound,color:'indigo'}]}/>
+    {plan && held > 0 && <div className="attention-strip"><AlertTriangle size={20}/><div><strong>{held} validation {held===1?'check needs':'checks need'} attention</strong><small>Review hard restrictions and unresolved evidence before dispatch.</small></div><a className="secondary" href="#validation">Review checks <ArrowRight size={15}/></a></div>}
+    <div className="panel-grid overview-charts"><Panel title="Camp occupancy" subtitle="Assigned people versus available places" action={<a className="text-link" href="#shelter">Shelter <ArrowUpRight size={14}/></a>}>{camps.length ? <div className="occupancy-list">{camps.map((camp,i)=><div key={i}><Progress label={camp.camp} value={camp.population} max={camp.capacity}/><small>{valueText(camp.families)} families · {valueText(camp.available_capacity)} free places</small></div>)}</div>:<Empty title="Awaiting camp data">Shelter allocations will appear here after processing.</Empty>}</Panel><Panel title="Funding by pool" subtitle="Released cash compared with expenses" action={<a className="text-link" href="#budget">Budget <ArrowUpRight size={14}/></a>}>{funds.length?<FundingChart funds={funds}/>:<Empty title="Awaiting funding data">Restricted donor accounts are tracked separately.</Empty>}</Panel></div>
+    <div className="section-title"><div><h2>Operational workspaces</h2><p>Explore each connected planning area</p></div></div><div className="area-links">{areas.map(id=>{const {icon:Icon,label}=pages[id];const area=plan?.areas?.[id];return <a href={`#${id}`} className="area-link panel" key={id}><span className="metric-icon"><Icon size={20}/></span><div><strong>{label}</strong><small>{area?`${area.shortages?.length ?? 0} recorded resource gaps`:'Awaiting plan'}</small></div><ArrowUpRight size={16}/>{area&&<Status value={area.status}/>}</a>})}</div>
+    <div className="panel-grid overview-lower"><Panel title="Recent message decisions" subtitle="Source evidence and conflict resolution" action={<a className="text-link" href="#messages">All messages <ArrowRight size={14}/></a>}>{data?.recent_messages?.length?<div className="activity-list">{data.recent_messages.map(msg=><div key={msg.id}><div><strong>{msg.sender||msg.filename||msg.id}</strong><small>{msg.reason||'No reason recorded'}</small></div><Status value={msg.status}/></div>)}</div>:<Empty title="No messages received"/>}</Panel><Panel title="Execution health" subtitle="Actual processing and reported usage" action={<a className="text-link" href="#trace">Trace <ArrowRight size={14}/></a>}><dl className="summary-list"><div><dt><ShieldCheck size={17}/> Plan status</dt><dd><Status value={plan?.status}/></dd></div><div><dt><ChartNoAxesCombined size={17}/> Model attempts</dt><dd>{valueText(usage?.calls)}</dd></div><div><dt><Boxes size={17}/> Reported tokens</dt><dd>{valueText(usage?.reported_tokens?.total_tokens)}</dd></div><div><dt>Latest run</dt><dd>{latest?`#${latest.id} · ${valueText(latest.duration_seconds)} s`:'—'}</dd></div></dl>{usage?.calls_missing_usage?.total_tokens>0&&<p className="muted-note">Some model attempts did not return usage. Totals are incomplete.</p>}<a className="secondary full-width" href="#updates">View update history <ArrowRight size={15}/></a></Panel></div>
   </>
 }

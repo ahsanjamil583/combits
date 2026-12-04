@@ -204,7 +204,7 @@ def normalize_facts(source: dict) -> list[dict]:
         if row['property'] == 'vehicle_capacity_kg' and ('vehicle_count', entity) not in keys:
             kinds = r'(?:truck|pickup|van|boat|tractor|bus|ambulance)(?:s|es)?'
             count_pattern = re.compile(rf'\b({"|".join(CARDINALS)}|\d+)\s+(?:[\w-]+\s+){{0,2}}{kinds}\b', re.IGNORECASE)
-            proofs = {str(item['entity']): item['evidence'] for item in facts if item['property'] == 'vehicle_kind'}
+            proofs = {str(item['entity']): item['evidence'] for item in facts if item['property'] == 'vehicle_kind' and item.get('grounded', True)}
             count_evidence = evidence if count_pattern.search(evidence) else proofs.get(entity, '')
             count = count_pattern.search(count_evidence)
             if count:
@@ -228,7 +228,7 @@ def normalize_facts(source: dict) -> list[dict]:
     facts = split_funds(recover_categories(facts))
     scheduled = {row['entity'] for row in facts if row['property'] == 'fund_release'}
     for row in list(facts):
-        if row['property'] != 'fund_commitment' or row['entity'] in scheduled:
+        if row['property'] != 'fund_commitment' or row['entity'] in scheduled or not row.get('grounded', True):
             continue
         quote = row['evidence'].casefold().strip()
         existing = re.search(r'\b(?:available|on hand|balance)\b', quote) or re.match(r'[^.!?]{1,50}\bfund\s+(?:rs\.?|pkr|usd|\$|€|£)\s*[\d,]', quote)
@@ -248,10 +248,82 @@ def supplier_identity(source: dict) -> str | None:
     return None
 
 
+# Recover only explicit, destination-specific access clauses. Do not fuzzy-match
+# arbitrary quotations or silently turn a binding rule into a soft preference.
+ACCESS_VEHICLE = r'(pickup|truck|van|boat|tractor|bus|ambulance|helicopter|motorcycle)'
+
+
+def access_clauses(raw: str, camps: set[str]) -> list[dict]:
+    clauses = []
+    for camp in sorted(camps):
+        name = r'\s+'.join(map(re.escape, camp.split()))
+        patterns = [
+            rf'(?<!\w){name}(?!\w)\s+sirf\s+(?:4x4\s+)?{ACCESS_VEHICLE}s?\s+se\s+(?:pohanch|pahunch|ponch)\s+sakte\s+hain\b',
+            rf'(?<!\w){name}(?!\w)\s+(?:is\s+)?(?:accessible|reachable)\s+only\s+(?:by\s+)?(?:a\s+|the\s+|4x4\s+)?{ACCESS_VEHICLE}s?\b',
+            rf'(?<!\w){name}(?!\w)\s+can\s+only\s+be\s+(?:reached|accessed)\s+by\s+(?:a\s+|the\s+|4x4\s+)?{ACCESS_VEHICLE}s?\b',
+            rf'\bonly\s+(?:a\s+|the\s+|4x4\s+)?{ACCESS_VEHICLE}s?\b\s+(?:can\s+)?(?:reach|access|enter|serve)\s+(?:the\s+)?{name}(?!\w)',
+            rf'(?<!\w){name}(?!\w)\s*(?:is\s+)?(?:accessible|reachable)\s+(?:by\s+)?(?:a\s+|the\s+|4x4\s+)?{ACCESS_VEHICLE}s?\s+only\b',
+        ]
+        for pattern in patterns:
+            for hit in re.finditer(pattern, raw, re.IGNORECASE):
+                # Do not infer an unconditional restriction from a conditional or
+                # time-bounded sentence, or from a multi-vehicle list.
+                start = max(raw.rfind(mark, 0, hit.start()) for mark in ('.', '!', '?', ';')) + 1
+                ends = [raw.find(mark, hit.end()) for mark in ('.', '!', '?', ';')]
+                end = min([idx for idx in ends if idx >= 0] or [len(raw)])
+                sentence = raw[start:end]
+                if re.search(r'\b(?:if|unless|until|after|before|during|except|when|tomorrow|today|agar|jab|tak|kal|not|no longer)\b', sentence, re.I):
+                    continue
+                if re.match(r'\s*(?:,|or\b|and\b|ya\b|aur\b)\s*(?:(?:a|the|4x4)\s+)?' + ACCESS_VEHICLE, raw[hit.end():], re.I):
+                    continue
+                clauses.append({'entity': camp, 'value': [hit.group(1).casefold()], 'evidence': hit.group()})
+    return clauses
+
+
+def repair_access(rule: dict, clauses: list[dict]) -> dict:
+    if rule['area'] != 'transport' or rule['property'] not in {'vehicle_kind', 'allowed_vehicle_kinds', 'route', 'closed_route'}:
+        return rule
+    if rule['operator'] not in {'allowed', 'eq'} or rule['match'] or rule['when'] or rule['scope'] or rule['effective'] or rule['expires']:
+        return rule
+    if rule.get('grounded', True):
+        return rule
+    value = rule['value'] if isinstance(rule['value'], list) else [rule['value']]
+    if len(value) != 1:
+        return rule
+    # Some model responses encode an access restriction as a boolean road closure.
+    # Reclassify only when the quoted language itself specifies the same access rule.
+    mislabeled_access = rule['property'] in {'route', 'closed_route'} and value[0] is True
+    if not mislabeled_access and not isinstance(value[0], str):
+        return rule
+    # Require matching vehicle and the same distinctive access phrase from the
+    # original quotation, not just a similar destination name.
+    proposed = ' '.join(rule['evidence'].casefold().split())
+    candidates = []
+    for clause in clauses:
+        if not mislabeled_access and value[0].casefold() != clause['value'][0]:
+            continue
+        literal = ' '.join(clause['evidence'].casefold().split())
+        tail = re.search(r'\b(?:only|sirf)\b.*', literal)
+        if tail and len(tail.group().split()) >= 4 and tail.group() in proposed:
+            candidates.append(clause)
+        elif rule['entity'].casefold() == clause['entity'].casefold() and literal in proposed:
+            candidates.append(clause)
+    unique = {(row['entity'], tuple(row['value'])): row for row in candidates}
+    if len(unique) != 1:
+        return rule
+    recovered = next(iter(unique.values()))
+    return rule | recovered | {'grounded': True, 'target': 'trips', 'property': 'vehicle_kind',
+                               'operator': 'allowed', 'hardness': 'hard',
+                               'grounding_repair': 'Recovered explicit destination access clause from original source.',
+                               'original_evidence': rule['evidence'], 'original_entity': rule['entity'],
+                               'original_property': rule['property'], 'original_value': rule['value']}
+
+
 def normalize_constraints(source: dict, facts: list[dict], camps: set[str]) -> list[dict]:
     rules = []
+    clauses = access_clauses(source['raw'], camps)
     for item in source['constraints']:
-        rule = {**item, 'match': dict(item['match'])}
+        rule = repair_access({**item, 'match': dict(item['match'])}, clauses)
         prop, target, op = rule['property'], rule['target'], rule['operator']
         if rule.get('grounded') is False and rule['area'] == 'transport' and prop in {'route', 'closed_route'}:
             quote = rule['evidence'].strip(' \t\r\n\'"“”‘’')
@@ -278,7 +350,7 @@ def normalize_constraints(source: dict, facts: list[dict], camps: set[str]) -> l
             elif op in {'neq', 'forbidden'}:
                 rule.update(target='trips', property='vehicle_kind', operator='forbidden')
             else:
-                rule.update(target='trips', property='vehicle_kind', operator='unresolved', hardness='soft')
+                rule.update(target='trips', property='vehicle_kind', operator='unresolved')
         elif prop in {'route', 'closed_route'} and target in {'', 'trips'} and rule['entity'] and rule['value'] is True and op in {'eq', 'forbidden'}:
             quote = rule['evidence'].casefold()
             vehicle = r'(pickup|truck|van|boat|tractor|bus|ambulance)'
@@ -330,9 +402,9 @@ def normalize_constraints(source: dict, facts: list[dict], camps: set[str]) -> l
         for key in ('effective', 'expires'):
             rule[key] = normalize_date(rule[key], source['raw'])
         rules.append(rule)
-    group_rules = [rule for rule in rules if rule['operator'] == 'separate']
+    group_rules = [rule for rule in rules if rule['operator'] == 'separate' and rule.get('grounded', True)]
     for fact in facts:
-        if fact['property'] not in {'group_fraction', 'group_people'} or not fact['entity']:
+        if fact['property'] not in {'group_fraction', 'group_people'} or not fact['entity'] or not fact.get('grounded', True):
             continue
         name = fact['entity']
         if any(name.casefold().replace('_', ' ') in str(rule['value']).casefold().replace('_', ' ') for rule in group_rules):
@@ -343,16 +415,29 @@ def normalize_constraints(source: dict, facts: list[dict], camps: set[str]) -> l
             rules.append({**fact, 'property': 'groups', 'value': name, 'target': 'camps', 'operator': 'separate',
                           'hardness': 'hard', 'evidence': statement.group(), 'entity': '', 'match': {}, 'when': {}, 'group_by': []})
     if any(row['area'] == 'transport' for row in [*facts, *rules]):
-        for camp in sorted(camps):
-            if any(row['target'] == 'trips' and row['property'] == 'vehicle_kind' and row['entity'].casefold() == camp.casefold()
-                   and row['operator'] == 'allowed' for row in rules):
+        for clause in clauses:
+            if any(row['target'] == 'trips' and row['property'] == 'vehicle_kind'
+                   and row['entity'].casefold() == clause['entity'].casefold()
+                   and row['operator'] == 'allowed' and row.get('grounded', True)
+                   and row['value'] == clause['value'] and not row['when'] and not row['match']
+                   for row in rules):
                 continue
-            name = r'\s+'.join(map(re.escape, camp.split()))
-            allowed = re.search(rf'\b{name}\b[^.!?]{{0,35}}?\b(?:only|sirf)\b[^.!?]{{0,25}}?\b(pickup|truck|van|boat|tractor|bus|ambulance)\b',
-                                source['raw'], re.IGNORECASE)
-            if allowed:
-                rules.append({'area': 'transport', 'target': 'trips', 'property': 'vehicle_kind', 'entity': camp,
-                              'operator': 'allowed', 'value': [allowed.group(1).casefold()], 'evidence': allowed.group(),
-                              'hardness': 'hard', 'effective': None, 'expires': None, 'match': {}, 'when': {},
-                              'group_by': [], 'unit': '', 'scope': {}, 'supersedes': False, 'grounded': True})
+            rules.append({'area': 'transport', 'target': 'trips', 'property': 'vehicle_kind',
+                          'operator': 'allowed', 'hardness': 'hard', 'effective': None, 'expires': None,
+                          'match': {}, 'when': {}, 'group_by': [], 'unit': '', 'scope': {},
+                          'supersedes': False, 'grounded': True, **clause})
+    # A road beyond a landmark is not the landmark itself. Keep an explicit
+    # closure as its own binding rule when a model conflates access and closure.
+    if any(row['area'] == 'transport' for row in [*facts, *rules]):
+        closure = re.compile(r'(?P<route>(?-i:[A-Z])[\w-]*(?:[ \t]+(?-i:[A-Z])[\w-]*){0,4}\s+ke\s+baad\s+wali\s+(?:sarak|sadak|road|raasta))\s+band\s+hai\b', re.I)
+        for hit in closure.finditer(source['raw']):
+            route = hit.group('route')
+            if any(row['target'] == 'trips' and row['property'] == 'route' and row['operator'] == 'forbidden'
+                   and row.get('grounded', True) and row['value'] == route for row in rules):
+                continue
+            rules.append({'area': 'transport', 'target': 'trips', 'property': 'route',
+                          'entity': route, 'operator': 'forbidden', 'value': route,
+                          'evidence': hit.group(), 'hardness': 'hard', 'effective': None,
+                          'expires': None, 'match': {}, 'when': {}, 'group_by': [], 'unit': '',
+                          'scope': {}, 'supersedes': False, 'grounded': True})
     return rules

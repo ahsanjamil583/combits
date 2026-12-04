@@ -43,17 +43,22 @@ class Fleet:
     def routes(self, camp: str, day) -> list[str | None]:
         options = strings(self.inputs.get('route_options', camp, day))
         if not options:
-            return [None]
+            # An explicit empty route list is different from an unreported route.
+            return [] if self.inputs.selected('route_options', camp, day) else [None]
         return [route for route in options if self.inputs.get('closed_route', route, day) is not True]
 
-    def allowed_kinds(self, camp: str, day) -> list[str]:
-        kinds = [vehicle_kind(kind) for kind in strings(self.inputs.get('allowed_vehicle_kinds', camp, day))]
+    def allowed_kinds(self, camp: str, day) -> list[str] | None:
+        # None means no restriction; [] means no vehicle satisfies all restrictions.
+        declared = self.inputs.selected('allowed_vehicle_kinds', camp, day)
+        kinds = {vehicle_kind(kind) for kind in strings(declared['value'])} if declared else None
         test_row = {'camp': camp, 'date': self.inputs.label(day)}
         for rule in self.engine.rules:
-            if rule['target'] == 'trips' and rule['property'] == 'vehicle_kind' and rule['operator'] == 'allowed' and self.engine.applies(rule, test_row):
-                allowed = [vehicle_kind(kind) for kind in strings(rule['value'])]
-                kinds = [kind for kind in kinds if kind in allowed] if kinds else allowed
-        return kinds
+            if (rule['target'] == 'trips' and rule['property'] == 'vehicle_kind'
+                and rule['operator'] == 'allowed' and rule['hardness'] == 'hard'
+                and self.engine.applies(rule, test_row)):
+                allowed = {vehicle_kind(kind) for kind in strings(rule['value'])}
+                kinds = allowed if kinds is None else kinds & allowed
+        return None if kinds is None else sorted(kinds)
 
     def record(self, row: dict):
         self.plan.rows('trips').append(row)
@@ -65,11 +70,13 @@ class Fleet:
         kinds = self.allowed_kinds(camp, day)
         route_ids = [source for route in routes if route for source in self.inputs.sources('closed_route', entity=route, day=day)]
         route_ids += self.inputs.sources('route_options', 'allowed_vehicle_kinds', entity=camp, day=day)
+        route_ids += [rule['id'] for rule in self.engine.rules if rule['target'] == 'trips'
+                      and rule['property'] in {'route', 'vehicle_kind'} and self.engine.applies(rule, {'camp': camp, 'date': self.inputs.label(day), 'item': item, 'category': category})]
         base = {'item': item, 'category': category, 'camp': camp, 'date': self.inputs.label(day),
                 'required_capabilities': capabilities, 'source_ids': route_ids}
-        if supplier and not kinds and not capabilities:
+        if supplier and kinds is None and not capabilities:
             destinations = strings(self.inputs.get('delivers_to', supplier, day))
-            if (not destinations or any(name_key(camp) == name_key(name) for name in destinations)) and routes:
+            if (not self.inputs.selected('delivers_to', supplier, day) or any(name_key(camp) == name_key(name) for name in destinations)) and routes:
                 yield base | {'mode': 'supplier', 'supplier': supplier, 'vehicle': None, 'vehicle_kind': 'supplier',
                               'route': routes[0], 'route_verified': routes[0] is not None, 'cost': 0,
                               'cargo_kg': cargo, 'capacity_kg': None, 'capabilities': [], 'vehicle_count': 0,
@@ -83,12 +90,12 @@ class Fleet:
             used = self.used[(base['date'], vehicle['vehicle'])]
             if used >= vehicle['available'] * vehicle['trips_per_vehicle_day']:
                 continue
-            if kinds and name_key(vehicle['vehicle_kind'] or '') not in {name_key(kind) for kind in kinds}:
+            if kinds is not None and name_key(vehicle['vehicle_kind'] or '') not in {name_key(kind) for kind in kinds}:
                 continue
             if not {name_key(value) for value in capabilities}.issubset({name_key(value) for value in vehicle['capabilities']}):
                 continue
             for route in routes:
-                if vehicle['routes'] and route not in vehicle['routes']:
+                if vehicle['routes'] and not any(route is not None and name_key(route) == name_key(allowed) for allowed in vehicle['routes']):
                     continue
                 yield base | {'mode': 'fleet', 'vehicle': vehicle['vehicle'], 'vehicle_kind': vehicle['vehicle_kind'],
                               'vehicle_id': f'{vehicle["vehicle"]} #{used % vehicle["available"] + 1}',
@@ -133,17 +140,26 @@ class Fleet:
 def deliver(*, plan: Plan, fleet: Fleet, ledger, engine, tables: dict, day, camp: str, item: str,
             category: str, required: float, ready_stock: float, price: float | None, unit_kg: float,
             capabilities: list[str], source_ids: list[str], supplier: str | None = None, whole_units=False,
-            destination_table: str | None = None, destination_record: dict | None = None) -> dict:
+            destination_table: str | None = None, destination_record: dict | None = None,
+            purchase_limit: float | None = None) -> dict:
     remaining, stock, bought, landed, spent = required, ready_stock, 0, 0, 0
+    if unit_kg <= 0:
+        raise ValueError('Cargo unit weight must be positive.')
     scale = 1 if whole_units else 1000
     while remaining > 1e-8:
         plan.inputs.check()
         progressed = False
-        for trip in fleet.candidates(item, category, camp, day, remaining * unit_kg, capabilities, supplier=supplier):
+        for trip in fleet.candidates(item, category, camp, day, remaining * unit_kg, capabilities,
+                                     supplier=supplier if stock <= 1e-8 else None):
             high = int((min(remaining, trip['cargo_kg'] / unit_kg, remaining if price is not None else stock) + 1e-9) * scale)
+            if purchase_limit is not None:
+                high = min(high, int((stock + max(0, purchase_limit - bought) + 1e-9) * scale))
             low, selected = 0, None
+            first_probe = True
             while low < high:
-                quantized = (low + high + 1) // 2
+                plan.inputs.check()
+                quantized = high if first_probe else (low + high + 1) // 2
+                first_probe = False
                 amount = quantized / scale
                 buy = max(0, amount - stock)
                 row = trip | {'cargo_kg': round(amount * unit_kg, 8), 'quantity': amount,
@@ -157,7 +173,7 @@ def deliver(*, plan: Plan, fleet: Fleet, ledger, engine, tables: dict, day, camp
                                   'cost': trip['cost'], 'source_ids': row['source_ids']})
                 proposed_delivery = (destination_record or {}) | {
                     'delivered_kg': round((destination_record or {}).get('delivered_before', 0) + landed + amount, 8),
-                    'delivered': landed + amount,
+                    'delivered': (destination_record or {}).get('delivered_before', 0) + landed + amount,
                 }
                 quote = None if engine.candidate('trips', row, tables, partial=True) or (
                     destination_table and engine.candidate(destination_table, proposed_delivery, tables, partial=True)
